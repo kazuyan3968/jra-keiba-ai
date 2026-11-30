@@ -5,7 +5,6 @@ import html
 import os
 import re
 from urllib.parse import urlencode
-import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -118,6 +117,12 @@ div[data-testid="stDeployButton"] { display: none; }
     color: #ffffff !important;
     box-shadow: 0 4px 12px rgba(74, 21, 75, 0.25) !important;
 }
+.race-banner-hurdle {
+    background: linear-gradient(135deg, #14532d 0%, #166534 55%, #052e16 100%) !important;
+    color: #ffffff !important;
+    border: 1.5px solid #86efac !important;
+    box-shadow: 0 4px 14px rgba(22, 101, 52, 0.30) !important;
+}
 
 .grade-pill-g1 {
     background: linear-gradient(135deg, #1c1917 0%, #44403c 100%);
@@ -130,6 +135,10 @@ div[data-testid="stDeployButton"] { display: none; }
 }
 .grade-pill-g3 {
     background-color: #d1fae5; color: #065f46;
+    font-size: 0.78rem; font-weight: 900; padding: 2px 10px; border-radius: 6px;
+}
+.grade-pill-hurdle {
+    background-color: #dcfce7; color: #166534;
     font-size: 0.78rem; font-weight: 900; padding: 2px 10px; border-radius: 6px;
 }
 
@@ -191,8 +200,8 @@ div[data-testid="stDeployButton"] { display: none; }
 
 .waku-badge {
     display: inline-flex; align-items: center; justify-content: center;
-    width: 26px; height: 26px; border-radius: 50%; font-weight: 800;
-    font-size: 0.82rem; box-shadow: 0 1px 2px rgba(0,0,0,0.18);
+    width: 28px; height: 28px; border-radius: 50%; font-weight: 800;
+    font-size: 0.86rem; box-shadow: 0 1px 2px rgba(0,0,0,0.18);
 }
 .waku-1 { background: #ffffff; color: #111827; border: 1.5px solid #9ca3af; }
 .waku-2 { background: #1f2937; color: #ffffff; }
@@ -203,8 +212,6 @@ div[data-testid="stDeployButton"] { display: none; }
 .waku-7 { background: #f97316; color: #ffffff; }
 .waku-8 { background: #ec4899; color: #ffffff; }
 
-.umaban-txt { font-weight: 800; font-size: 1.0rem; }
-.umaban-top { color: #dc2626; }
 .mark-badge { font-weight: 900; font-size: 1.02rem; color: #dc2626; }
 .pop-tag { font-size: 0.70rem; color: #2563eb; font-weight: 600; line-height: 1.1; }
 .odds-val { font-size: 0.98rem; font-weight: 800; color: #111827; line-height: 1.2; }
@@ -376,18 +383,42 @@ def _get_query_param(key: str, default: str = "") -> str:
         return default
 
 
-def _detect_banner_grade_style(race_title: str) -> tuple[str, str]:
-    """レース名からグレードを判定し、(追加CSSクラス, グレードバッジHTML) を返す"""
+def _detect_banner_grade_style(race_title: str, is_hurdle: bool = False) -> tuple[str, str]:
+    """レース名・障害フラグからグレードを判定し、(追加CSSクラス, グレードバッジHTML) を返す"""
     t = str(race_title or "")
     if re.search(r"[\(（\[]\s*J\.?\s*G\s*1\s*[\)）\]]|[\(（\[]\s*G\s*[1ⅠI]\s*[\)）\]]", t, re.IGNORECASE):
-        return "race-banner race-banner-g1", '<span class="grade-pill-g1">G1 SPECIAL</span>'
+        pill_txt = "J.G1 SPECIAL" if is_hurdle else "G1 SPECIAL"
+        return "race-banner race-banner-g1", f'<span class="grade-pill-g1">{pill_txt}</span>'
     if re.search(r"[\(（\[]\s*J\.?\s*G\s*2\s*[\)）\]]|[\(（\[]\s*G\s*[2Ⅱ]\s*[\)）\]]", t, re.IGNORECASE):
-        return "race-banner race-banner-g2", '<span class="grade-pill-g2">G2</span>'
+        pill_txt = "J.G2" if is_hurdle else "G2"
+        return "race-banner race-banner-g2", f'<span class="grade-pill-g2">{pill_txt}</span>'
     if re.search(r"[\(（\[]\s*J\.?\s*G\s*3\s*[\)）\]]|[\(（\[]\s*G\s*[3Ⅲ]\s*[\)）\]]", t, re.IGNORECASE):
-        return "race-banner race-banner-g3", '<span class="grade-pill-g3">G3</span>'
+        pill_txt = "J.G3" if is_hurdle else "G3"
+        return "race-banner race-banner-g3", f'<span class="grade-pill-g3">{pill_txt}</span>'
+    if is_hurdle:
+        return "race-banner race-banner-hurdle", '<span class="grade-pill-hurdle">障害戦</span>'
     if re.search(r"[\(（\[]\s*L\s*[\)）\]]|オープン|ステークス|S$", t.strip()):
         return "race-banner race-banner-listed", ""
     return "race-banner", ""
+
+
+def select_safe_axis_horse_num(df_sorted: pd.DataFrame, exclude_fav1: bool, max_axis_odds: float = 30.0) -> int | None:
+    """
+    単勝50倍超などの超大穴を軸にしない安全装置。
+    単勝 max_axis_odds（初期30倍）以内 → なければ50倍以内 → なければ最上位からAI最上位の1頭を軸として選ぶ。
+    """
+    pool = df_sorted.copy()
+    if exclude_fav1:
+        no_fav1 = pool[pool["popularity"] != 1]
+        if not no_fav1.empty:
+            pool = no_fav1
+
+    for cap in (max_axis_odds, 50.0):
+        cand = pool[pool["win_odds"] <= cap]
+        if not cand.empty:
+            return int(cand.iloc[0]["horse_num"])
+
+    return int(pool.iloc[0]["horse_num"]) if not pool.empty else None
 
 
 # ==============================================================================
@@ -546,7 +577,8 @@ style_map = {
 }
 selected_style_mode = style_map[style_label]
 
-init_ai_w = float(st.session_state.pop("_init_ai_weight", 1.00))
+# AI独自度の初期値を0.80（AI 80%＋市場オッズ20%）に設定し国際G1等のデータ欠損暴走を防止
+init_ai_w = float(st.session_state.pop("_init_ai_weight", 0.80))
 ai_weight = st.sidebar.slider(
     "AI独自度（低いほど実オッズの実力評価を加味）",
     min_value=0.40,
@@ -583,7 +615,7 @@ pair_odds_df = st.session_state.get("auto_pair_odds_df")
 exacta_odds_df = st.session_state.get("auto_exacta_odds_df")
 trio_odds_df = st.session_state.get("auto_trio_odds_df")
 
-# 1. 単勝予測確率の算出（キャリブレーション補正済み）
+# 1. 単勝予測確率の算出（キャリブレーション補正済み＋市場オッズブレンド）
 ai_pure_prob = train_model.predict_calibrated_win_probs(race_df, artifact)
 
 mkt_raw = 0.80 / np.clip(race_df["win_odds"].to_numpy(dtype=float), 1.1, 500.0)
@@ -644,13 +676,17 @@ race_df["ai_rank"] = np.arange(1, len(race_df) + 1)
 marks = ["◎", "○", "▲", "△", "☆"]
 race_df["印"] = [marks[i] if i < len(marks) else "--" for i in range(len(race_df))]
 
+# 安全装置付きの軸馬1頭を決定（単勝30倍以内優先、50倍超の超大穴は軸にしない）
+safe_axis_horse_num = select_safe_axis_horse_num(race_df, exclude_fav1=exclude_fav1, max_axis_odds=30.0)
 
-def get_signal_and_conf(row) -> tuple[str, str]:
+
+def get_signal_and_conf(row, axis_h_num: int | None) -> tuple[str, str]:
     rank = int(row["ai_rank"])
+    h_num = int(row["horse_num"])
     ev = float(row["単勝期待値(EV)"])
     win_p = float(row["pred_win_pct"])
 
-    if rank == 1 and not (exclude_fav1 and int(row["popularity"]) == 1):
+    if axis_h_num is not None and h_num == axis_h_num:
         sig = '<span class="sig-axis">軸</span>'
     elif ev >= ev_threshold and win_p >= 4.0:
         sig = '<span class="sig-value">穴注目</span>'
@@ -672,7 +708,7 @@ def get_signal_and_conf(row) -> tuple[str, str]:
 
 sigs, confs = [], []
 for _, r in race_df.iterrows():
-    s_html, c_html = get_signal_and_conf(r)
+    s_html, c_html = get_signal_and_conf(r, safe_axis_horse_num)
     sigs.append(s_html)
     confs.append(c_html)
 race_df["signal_html"] = sigs
@@ -835,12 +871,25 @@ with tab_main:
             st.caption("※ 過去日や週末のレースを選ぶ場合は、左上の「>」からサイドバーを開いて開催日を選択してください。")
 
     # ==========================================================================
-    # レース情報バナー（G1は黄金色・G2は紅・G3は緑・OP/Lは紫で自動切替）
+    # レース情報バナー（G1は黄金色・G2は紅・G3は緑・障害戦は深緑で自動切替）
     # ==========================================================================
-    surface_short = "ダ" if "ダ" in str(r_info["surface"]) else "芝"
+    raw_title_val = (
+        str(r_info["race_title"]).strip()
+        if "race_title" in race_df.columns and pd.notna(r_info["race_title"])
+        else ""
+    )
+    raw_surf_str = str(r_info.get("surface", "芝"))
+    is_hurdle_banner = ("障" in raw_surf_str) or ("障害" in raw_title_val)
+    if is_hurdle_banner:
+        surface_short = "障"
+    elif "ダ" in raw_surf_str:
+        surface_short = "ダ"
+    else:
+        surface_short = "芝"
+
     race_title_display = (
-        str(r_info["race_title"])
-        if "race_title" in race_df.columns and pd.notna(r_info["race_title"]) and str(r_info["race_title"]).strip() != ""
+        raw_title_val
+        if raw_title_val != ""
         else f"{r_info['venue']} {surface_short}{int(r_info['distance'])}m"
     )
     start_time_display = (
@@ -861,7 +910,7 @@ with tab_main:
     max_ev_val = float(race_df["単勝期待値(EV)"].max())
     active_candidates = int((race_df["ai_rank"] <= 6).sum())
 
-    banner_cls, grade_pill_html = _detect_banner_grade_style(race_title_display)
+    banner_cls, grade_pill_html = _detect_banner_grade_style(race_title_display, is_hurdle=is_hurdle_banner)
     venue_esc = html.escape(str(r_info["venue"]))
     time_esc = html.escape(start_time_display)
     rtitle_esc = html.escape(race_title_display)
@@ -899,11 +948,12 @@ with tab_main:
     )
     st.markdown(banner_html, unsafe_allow_html=True)
 
-    def render_horse_chips(nums: list[int], df_horses: pd.DataFrame, is_axis: bool = False) -> str:
+    def render_horse_chips(nums: list[int], df_horses: pd.DataFrame, is_axis: bool = False, sort_num: bool = True) -> str:
         num_to_name = dict(zip(df_horses["horse_num"].astype(int), df_horses["horse_name"]))
         cls = "horse-chip horse-chip-axis" if is_axis else "horse-chip"
+        ordered_nums = sorted(int(n) for n in nums) if sort_num else [int(n) for n in nums]
         chips = []
-        for n in nums:
+        for n in ordered_nums:
             nm_esc = html.escape(str(num_to_name.get(n, "")))
             chips.append(f'<span class="{cls}">{n:02d} {nm_esc}</span>')
         return "".join(chips)
@@ -986,8 +1036,8 @@ with tab_main:
     elif current_mode == "500":
         m500 = budget_modes["mode_500"]
         df_500 = m500["tickets_df"]
-        axis_html = render_horse_chips(m500["axis"], race_df, is_axis=True)
-        foll_html = render_horse_chips(m500["followers"], race_df, is_axis=False)
+        axis_html = render_horse_chips(m500["axis"], race_df, is_axis=True, sort_num=True)
+        foll_html = render_horse_chips(m500["followers"], race_df, is_axis=False, sort_num=True)
         card_500 = (
             '<div class="bet-card">'
             f'<div class="bet-card-title">500円モード：3連複 2頭軸5頭流し（計 {len(df_500)}点 × 100円 ＝ {m500["total_cost"]}円）</div>'
@@ -1033,10 +1083,10 @@ with tab_main:
         df_trio_2000 = m2000["trio_df"]
         df_exacta_2000 = m2000["exacta_df"]
         df_wide_2000 = m2000["wide_df"]
-        t_ax_html = render_horse_chips(m2000["trio_axis"], race_df, is_axis=True)
-        t_fl_html = render_horse_chips(m2000["trio_followers"], race_df)
-        ex_bx_html = render_horse_chips(m2000["exacta_box"], race_df)
-        wd_bx_html = render_horse_chips(m2000["wide_box"], race_df)
+        t_ax_html = render_horse_chips(m2000["trio_axis"], race_df, is_axis=True, sort_num=True)
+        t_fl_html = render_horse_chips(m2000["trio_followers"], race_df, is_axis=False, sort_num=True)
+        ex_bx_html = render_horse_chips(m2000["exacta_box"], race_df, is_axis=False, sort_num=True)
+        wd_bx_html = render_horse_chips(m2000["wide_box"], race_df, is_axis=False, sort_num=True)
         card_2000 = (
             '<div class="bet-card">'
             f'<div class="bet-card-title">2000円モード：3券種フルパッケージ（計 20点 × 100円 ＝ {m2000["total_cost"]:,}円）</div>'
@@ -1127,7 +1177,7 @@ with tab_main:
         st.code(ipat_data["ipat_csv"].strip(), language="text")
 
     # ==========================================================================
-    # 出走表 ＋ 右側インライン詳細パネル
+    # 出走表 ＋ 右側インライン詳細パネル（枠番列なし・枠色バッジで馬番表示）
     # ==========================================================================
     valid_horse_nums = set(race_df["horse_num"].astype(int).tolist())
     sel_detail_h = st.session_state.get("selected_detail_horse")
@@ -1183,7 +1233,6 @@ with tab_main:
 
         base_row_cls = "row-rank-1" if ai_rank == 1 else ("row-rank-2" if ai_rank == 2 else ("row-rank-3" if ai_rank == 3 else ""))
         row_cls = f"{base_row_cls} row-selected".strip() if is_sel_row else base_row_cls
-        umaban_cls = "umaban-txt umaban-top" if ai_rank <= 2 else "umaban-txt"
 
         ability = float(r["ability_score"])
         bar_pct = int(np.clip((ability - 35.0) / (75.0 - 35.0) * 100.0, 8, 100))
@@ -1217,8 +1266,7 @@ with tab_main:
             f'<tr class="{row_cls}">'
             f'<td><div class="pop-tag">{int(r["popularity"])}人気</div><div class="odds-val">{float(r["win_odds"]):.1f}</div></td>'
             f'<td style="font-weight:800;">{ai_rank}</td>'
-            f'<td><span class="waku-badge waku-{waku}">{waku}</span></td>'
-            f'<td><span class="{umaban_cls}">{umaban}</span></td>'
+            f'<td><span class="waku-badge waku-{waku}">{umaban}</span></td>'
             f'<td><span class="mark-badge">{mark_esc}</span></td>'
             f'<td class="horse-cell">'
             f'<div class="horse-title"><a class="horse-link" href="{detail_href}" target="_self">{hname_esc}</a></div>'
@@ -1239,7 +1287,7 @@ with tab_main:
     shutuba_html = (
         '<div class="shutuba-wrapper"><table class="shutuba-table">'
         '<thead><tr>'
-        '<th>単勝オッズ ▼</th><th>AI順位 ▼</th><th>枠</th><th>馬番</th><th>印</th>'
+        '<th>単勝オッズ ▼</th><th>AI順位 ▼</th><th>馬番</th><th>印</th>'
         '<th style="text-align:left; padding-left:10px;">馬名 / 騎手 ▼</th>'
         '<th>シグナル</th><th>信頼度</th><th>能力値 ▼</th>'
         '<th>勝率 ▼</th><th>2着内率 ▼</th><th>3着内率 ▼</th><th>単勝EV ▼</th>'
@@ -1286,7 +1334,7 @@ with tab_main:
 
     def format_horse_list(nums: list[int], df_horses: pd.DataFrame) -> str:
         num_to_name = dict(zip(df_horses["horse_num"].astype(int), df_horses["horse_name"]))
-        return " , ".join([f"{n:02d}({num_to_name.get(n, '')})" for n in nums])
+        return " , ".join([f"{n:02d}({num_to_name.get(n, '')})" for n in sorted(int(x) for x in nums)])
 
     st.markdown("### 券種別 詳細データ一覧")
     tab_win, tab_umaren, tab_wide, tab_trio = st.tabs([
@@ -1586,9 +1634,8 @@ with tab_help:
         f'<p style="margin-bottom:8px;"><strong>ステータス：</strong> {t_badge_esc}</p>'
         f'<p style="color:#475569; margin-bottom:10px;">{t_detail_esc}</p>'
         '<div class="formula-box">'
-        'JRA実データ5年分を収集して再学習するコマンド手順:<br>'
-        '1. python 05_scrape_history.py --start-date 2022-01-01 --end-date 2026-11-24 --min-race-num 1<br>'
-        '2. python 02_train_model.py'
+        '直近開催分を安全に追記して再学習するコマンド:<br>'
+        'python update_recent_data.py --start-date 2026-11-28 --end-date 2026-11-29 --min-race-num 1'
         '</div>'
         '</div>'
         '<div class="help-card">'
@@ -1596,7 +1643,7 @@ with tab_help:
         '<table class="help-table">'
         '<thead><tr><th>機能・ボタン</th><th>動作内容</th></tr></thead>'
         '<tbody>'
-        '<tr><td><strong>出走表の馬名クリック</strong></td><td>別ウィンドウを開かず、出走表の右側に馬詳細パネルが表示されます。シグナル判定理由・AI特徴量寄与度・基本情報（性齢/厩舎/血統/間隔/通算）・近5走成績を一覧でき、「‹ 前の馬 / 次の馬 ›」で全頭を素早く確認できます。</td></tr>'
+        '<tr><td><strong>出走表の馬名クリック</strong></td><td>別ウィンドウを開かず、出走表の右側に馬詳細パネルが表示されます。シグナル判定理由・AI特徴量寄与度・適性サマリー（障害戦は障害コース特化診断）・基本情報・近5走成績を一覧でき、「‹ 前の馬 / 次の馬 ›」で全頭を素早く確認できます。</td></tr>'
         '<tr><td><strong>開催馬場ボタン（東京・京都 等）</strong></td><td>開催日のレース一覧を取得すると、当日の開催場が丸角ボタンで並びます。タップするだけで別会場の同R（またはメインR）へ即座に切り替わります。</td></tr>'
         '<tr><td><strong>← 前R / 1R〜12R / 次R →</strong></td><td>選択中の競馬場の前後のレースや指定R番号へワンタップで移動し、出馬表と全オッズを自動取得します。</td></tr>'
         '<tr><td><strong>最新更新</strong></td><td>発走直前のオッズ変動を取り込むため、現在表示しているレースのオッズを再取得します。</td></tr>'
@@ -1604,14 +1651,15 @@ with tab_help:
         '</table>'
         '</div>'
         '<div class="help-card">'
-        '<h4>3. 狙い方スタイルとAI独自度の仕組み</h4>'
+        '<h4>3. 狙い方スタイル・AI独自度・軸安全装置の仕組み</h4>'
         '<table class="help-table">'
         '<thead><tr><th>設定項目</th><th>内容と効果</th></tr></thead>'
         '<tbody>'
-        '<tr><td><strong>標準バランス（初期設定）</strong></td><td>三連複の「1頭目の軸」をAI予測上位4頭以内の実力馬から選び、「2頭目の軸と相手5頭」に期待値の高い中穴を絡める王道スタイルです。</td></tr>'
+        '<tr><td><strong>標準バランス（初期設定）</strong></td><td>三連複の「1頭目の軸」を単勝30倍以内のAI上位馬から選び、「2頭目の軸と相手5頭」に期待値の高い中穴を絡める王道スタイルです。</td></tr>'
         '<tr><td><strong>堅実重視（的中率優先）</strong></td><td>軸2頭・BOX候補ともにAI実力上位馬に限定し、的中率の重みを強めて現実的な決着を狙います。</td></tr>'
         '<tr><td><strong>穴狙い特化（高配当EV優先）</strong></td><td>的中率よりも期待値（EV）の大きさを優先して高配当を狙います。</td></tr>'
-        '<tr><td><strong>AI独自度（初期値 100%）</strong></td><td>AI純粋確率と単勝オッズから逆算した市場評価の合成比率を調整します。</td></tr>'
+        '<tr><td><strong>AI独自度（初期値 80%）</strong></td><td>キャリブレーション済みAI純粋勝率（80%）と実オッズから逆算した市場評価（20%）を合成し、海外馬やデータ欠損馬の極端なズレを防ぎます。</td></tr>'
+        '<tr><td><strong>軸の安全装置</strong></td><td>単勝30倍超の超大穴はAI1位でも「軸」にはせず「穴注目（相手・ヒモ）」に回し、単勝30倍以内のAI最上位馬を軸に据えます。</td></tr>'
         '</tbody>'
         '</table>'
         '</div>'

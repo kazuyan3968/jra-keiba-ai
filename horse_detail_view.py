@@ -16,6 +16,36 @@ VENUE_RE = re.compile(
     r"(札幌|函館|福島|新潟|東京|中山|中京|京都|阪神|小倉|大井|川崎|船橋|浦和|門別|盛岡|水沢|金沢|笠松|名古屋|園田|姫路|高知|佐賀|帯広|海外)"
 )
 
+FIXED_HURDLE_VENUES = {"中山", "阪神"}
+MOVABLE_HURDLE_VENUES = {"東京", "京都", "中京", "新潟", "福島", "小倉"}
+
+
+def _safe_int(val, default: int = 0) -> int:
+    if val is None or pd.isna(val):
+        return default
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    if val is None or pd.isna(val):
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _hurdle_course_type(venue: str) -> str:
+    v = str(venue or "").strip()
+    if v in FIXED_HURDLE_VENUES:
+        return "固定障害"
+    if v in MOVABLE_HURDLE_VENUES:
+        return "置き障害"
+    return ""
+
 
 def _make_soup(html_txt: str) -> BeautifulSoup:
     try:
@@ -105,6 +135,39 @@ def _season_label(date_str: str) -> str:
     return "冬(12〜2月)"
 
 
+def _fmt_rank_opt(val) -> str:
+    if val is None or pd.isna(val):
+        return "-"
+    try:
+        return f"{int(float(val))}着"
+    except (ValueError, TypeError):
+        return "-"
+
+
+def _grade_num_to_label(val) -> str:
+    if val is None or pd.isna(val):
+        return "不明"
+    try:
+        v = float(val)
+    except (ValueError, TypeError):
+        return "不明"
+    if v >= 4.8:
+        return "G1"
+    if v >= 3.8:
+        return "G2"
+    if v >= 2.8:
+        return "G3"
+    if v >= 1.8:
+        return "OP/L"
+    if v >= 1.4:
+        return "3勝"
+    if v >= 1.1:
+        return "2勝"
+    if v >= 0.8:
+        return "1勝"
+    return "新馬/未勝利"
+
+
 @st.cache_data(ttl=600, show_spinner=False)
 def _fetch_race_horse_meta(race_id: str) -> dict:
     """
@@ -157,7 +220,7 @@ def _fetch_race_horse_meta(race_id: str) -> dict:
     return meta_by_num
 
 
-def _parse_db_results_table(soup: BeautifulSoup, max_runs: int = 40) -> list[dict]:
+def _parse_db_results_table(soup: BeautifulSoup, max_runs: int = 50) -> list[dict]:
     """db.netkeiba.com の table.db_h_race_results から全過去走（最大max_runs走）を列名ベースで抽出する"""
     tbl = soup.select_one("table.db_h_race_results")
     if not tbl:
@@ -454,7 +517,7 @@ def fetch_horse_profile_and_past5(race_id: str, horse_num: int, horse_name: str)
                             a_bms = tds2[1].find("a")
                             info["bms"] = a_bms.get_text(strip=True) if a_bms else tds2[1].get_text(" ", strip=True).split()[0]
 
-                db_runs = _parse_db_results_table(soup, max_runs=40)
+                db_runs = _parse_db_results_table(soup, max_runs=50)
                 if db_runs:
                     info["runs"] = db_runs
         except Exception:
@@ -475,7 +538,7 @@ def fetch_horse_profile_and_past5(race_id: str, horse_num: int, horse_name: str)
                     if resp_s.status_code != 200:
                         continue
                     soup_s = _make_soup(_decode_html(resp_s))
-                    sub_runs = _parse_db_results_table(soup_s, max_runs=40)
+                    sub_runs = _parse_db_results_table(soup_s, max_runs=50)
                     if sub_runs:
                         info["runs"] = sub_runs
                         break
@@ -495,6 +558,180 @@ def fetch_horse_profile_and_past5(race_id: str, horse_num: int, horse_name: str)
     return info
 
 
+def _summarize_hurdle_tendencies(
+    all_runs: list[dict],
+    target_venue: str,
+    target_distance: int,
+    target_date: str,
+    target_cond: str,
+    row: pd.Series,
+) -> dict:
+    """
+    障害レース専用の特徴・適性サマリー生成：
+    ・障害成績 vs 平地成績の分離
+    ・初障害 / 障害2戦目（飛越慣れ）/ 経験馬の判定
+    ・固定障害（中山・阪神） vs 置き障害（東京・京都・中京・新潟・福島・小倉）のコース系統ローテ
+    ・障害距離・脚質・馬場適性
+    """
+    parsed = []
+    for r in all_runs:
+        rk_s = str(r.get("rank", "")).strip()
+        dist_s = str(r.get("distance", "")).strip()
+        r_name = str(r.get("race_name", "")).strip()
+        is_h = dist_s.startswith("障") or ("障害" in r_name)
+        is_fall = rk_s in ("中", "止", "除", "取")
+        if not rk_s.isdigit() and not is_fall:
+            continue
+        parsed.append({
+            "date": str(r.get("date_full", "")),
+            "venue": str(r.get("venue", "")),
+            "distance": dist_s,
+            "condition": str(r.get("condition", "")),
+            "rank": int(rk_s) if rk_s.isdigit() else 99,
+            "is_fall": is_fall,
+            "is_hurdle": is_h,
+            "passing": str(r.get("passing", "")),
+            "jockey": str(r.get("jockey", "")),
+        })
+
+    h_runs = [x for x in parsed if x["is_hurdle"]]
+    f_runs = [x for x in parsed if not x["is_hurdle"]]
+
+    fb_h_cnt = _safe_int(row.get("past_hurdle_runs5"), 0)
+    total_h_cnt = max(len(h_runs), fb_h_cnt)
+
+    cur_ctype = _hurdle_course_type(target_venue)
+
+    def _stats(sub: list[dict]) -> tuple[int, int, int, int, float]:
+        n = len(sub)
+        w = sum(1 for x in sub if x["rank"] == 1)
+        s = sum(1 for x in sub if x["rank"] == 2)
+        t = sum(1 for x in sub if x["rank"] == 3)
+        p_rate = (w + s + t) / n if n > 0 else 0.0
+        return w, s, t, n - (w + s + t), p_rate
+
+    bullets = []
+    badges = []
+    headline_parts = []
+
+    if total_h_cnt == 0:
+        badges.append(("初障害", "#b91c1c", "#fef2f2"))
+        if cur_ctype:
+            badges.append((f"{target_venue}({cur_ctype})", "#047857", "#ecfdf5"))
+        headline_parts.append("今回が初障害の挑戦馬")
+        if f_runs:
+            fw, fs, ft, fo, _ = _stats(f_runs)
+            bullets.append(
+                f"初障害診断：今回が障害初戦（平地戦績 [{fw}-{fs}-{ft}-{fo}]）。"
+                "平地の脚力だけでなく、1戦目からの飛越センスと障害騎手の起用が鍵になります。"
+            )
+        else:
+            bullets.append("初障害診断：今回が障害初戦です。飛越の慣れとスタミナ面がポイントになります。")
+    elif total_h_cnt == 1:
+        badges.append(("障害2戦目", "#7c3aed", "#f5f3ff"))
+        if cur_ctype:
+            badges.append((f"{target_venue}({cur_ctype})", "#047857", "#ecfdf5"))
+        headline_parts.append("飛越慣れが見込める障害2戦目")
+        if h_runs:
+            h0 = h_runs[0]
+            rk_txt = "競走中止" if h0["is_fall"] else f"{h0['rank']}着"
+            bullets.append(
+                f"障害キャリア：障害2戦目（前走 {h0['venue']}{h0['distance']} {rk_txt}）。"
+                "初障害を一度経験したことで飛越のスムーズさが増し、2戦目で一変する王道ローテです。"
+            )
+        else:
+            bullets.append("障害キャリア：障害2戦目。一度障害を経験した上積みが見込めます。")
+    elif h_runs:
+        hw, hs, ht, ho, hpr = _stats(h_runs)
+        rec_h = f"[{hw}-{hs}-{ht}-{ho}]"
+        badges.append((f"障害{total_h_cnt}戦 {rec_h}", "#047857", "#ecfdf5"))
+        if hpr >= 0.40:
+            headline_parts.append(f"障害実績上位{rec_h}")
+        else:
+            headline_parts.append(f"障害キャリア{total_h_cnt}戦{rec_h}")
+        falls = sum(1 for x in h_runs if x["is_fall"])
+        fall_note = f"（中止{falls}回）" if falls > 0 else "（完走安定）"
+        bullets.append(
+            f"障害通算成績：障害戦 {rec_h}（複勝率{int(round(hpr * 100))}%）{fall_note}。"
+        )
+    else:
+        badges.append((f"障害経験{total_h_cnt}戦", "#047857", "#ecfdf5"))
+        headline_parts.append(f"障害キャリア{total_h_cnt}戦の経験馬")
+        bullets.append(f"障害キャリア：直近5走内で障害戦を{total_h_cnt}戦経験しています。")
+
+    if h_runs:
+        same_type_runs = [x for x in h_runs if _hurdle_course_type(x["venue"]) == cur_ctype and cur_ctype != ""]
+        if cur_ctype:
+            if same_type_runs:
+                w, s, t, o, pr = _stats(same_type_runs)
+                rec_ct = f"[{w}-{s}-{t}-{o}]"
+                bullets.append(
+                    f"障害コース系統：今回の{target_venue}は『{cur_ctype}』。同系統の障害成績は {rec_ct}（複勝率{int(round(pr * 100))}%）。"
+                )
+                if pr >= 0.50 and len(same_type_runs) >= 2:
+                    badges.append((f"{cur_ctype}得意 {rec_ct}", "#1d4ed8", "#eff6ff"))
+                    if len(headline_parts) < 2:
+                        headline_parts.append(f"{cur_ctype}コース巧者{rec_ct}")
+            else:
+                bullets.append(
+                    f"障害コース系統：今回の{target_venue}は『{cur_ctype}』で、同系統の障害コースは初出走です。"
+                )
+
+        last_run = parsed[0] if parsed else None
+        if last_run:
+            if not last_run["is_hurdle"]:
+                bullets.append(f"ローテーション：前走は平地（{last_run['venue']}{last_run['distance']}）からの障害転向ローテです。")
+                badges.append(("平地→障害転向", "#d97706", "#fffbeb"))
+            else:
+                prev_ctype = _hurdle_course_type(last_run["venue"])
+                if prev_ctype and cur_ctype and prev_ctype != cur_ctype:
+                    rote_lbl = f"{prev_ctype}→{cur_ctype}替わり"
+                    bullets.append(
+                        f"ローテーション：前走の{last_run['venue']}（{prev_ctype}）から今回は{target_venue}（{cur_ctype}）へのコース系統替わりです。"
+                    )
+                    badges.append((rote_lbl, "#0369a1", "#f0f9ff"))
+                elif prev_ctype and cur_ctype and prev_ctype == cur_ctype:
+                    bullets.append(
+                        f"ローテーション：前走に続き同じ『{cur_ctype}』コースでの連続出走です。"
+                    )
+
+        h_corners = []
+        for x in h_runs[:6]:
+            if x["is_fall"]:
+                continue
+            m_p = re.match(r"^(\d+)", x["passing"].strip())
+            if m_p:
+                h_corners.append(int(m_p.group(1)))
+        if len(h_corners) >= 2:
+            avg_pos = float(np.mean(h_corners))
+            if avg_pos <= 3.0:
+                bullets.append("障害脚質：飛越のロスが少ない前目（逃げ・先行）で運べるタイプです。")
+                badges.append(("障害先行型", "#dc2626", "#fef2f2"))
+            elif avg_pos <= 6.5:
+                bullets.append("障害脚質：中団好位で折り合い、終盤に置かれずに脚を使えるタイプです。")
+            else:
+                bullets.append("障害脚質：後方から飛越をリズム良くこなして終いに差し込むタイプです。")
+
+    target_pool = h_runs if len(h_runs) >= 2 else parsed
+    heavy_runs = [x for x in target_pool if any(k in x["condition"] for k in ("稍", "重", "不"))]
+    if len(heavy_runs) >= 2:
+        w, s, t, o, pr = _stats(heavy_runs)
+        if pr >= 0.45:
+            bullets.append(f"馬場適性：道悪（稍重〜不良）でも [{w}-{s}-{t}-{o}] とパワーを要する馬場を苦にしません。")
+            badges.append((f"道悪OK [{w}-{s}-{t}-{o}]", "#0369a1", "#f0f9ff"))
+
+    headline = "【障害戦分析】" + " ／ ".join(headline_parts[:2]) + "。"
+    return {
+        "headline": headline,
+        "bullets": bullets[:5],
+        "badges": badges[:4],
+        "is_hurdle": True,
+        "hurdle_runs": h_runs,
+        "flat_runs": f_runs,
+        "total_hurdle_count": total_h_cnt,
+    }
+
+
 def summarize_horse_tendencies(
     all_runs: list[dict],
     target_venue: str,
@@ -502,11 +739,22 @@ def summarize_horse_tendencies(
     target_distance: int,
     target_date: str,
     target_cond: str,
+    row: pd.Series | None = None,
 ) -> dict:
     """
     取得した全戦績からコース適性・距離適性・季節傾向・馬場状態・脚質傾向を自動分析し、
-    一目でわかる概要テキストと適性バッジを生成する。
+    一目でわかる概要テキストと適性バッジを生成する（障害レースは障害専用ロジックへ自動分岐）。
     """
+    if "障" in str(target_surface):
+        return _summarize_hurdle_tendencies(
+            all_runs=all_runs,
+            target_venue=target_venue,
+            target_distance=target_distance,
+            target_date=target_date,
+            target_cond=target_cond,
+            row=row if row is not None else pd.Series(dtype="object"),
+        )
+
     valid = []
     for r in all_runs:
         rk_s = str(r.get("rank", "")).strip()
@@ -527,6 +775,7 @@ def summarize_horse_tendencies(
             "headline": "戦績データが少ないため、近走の着順・騎手気配・調教を中心にご確認ください。",
             "bullets": [],
             "badges": [],
+            "is_hurdle": False,
         }
 
     def _stats(sub: list[dict]) -> tuple[int, int, int, int, float]:
@@ -541,7 +790,6 @@ def summarize_horse_tendencies(
     badges = []
     headline_parts = []
 
-    # 1. 競馬場（コース）適性
     by_venue: dict[str, list[dict]] = {}
     for x in valid:
         v = x["venue"]
@@ -579,7 +827,6 @@ def summarize_horse_tendencies(
         if not headline_parts:
             headline_parts.append(f"{v}コース好走歴あり[{w}-{s}-{t}-{o}]")
 
-    # 2. 距離・トラック適性
     surf_short = "ダ" if "ダ" in str(target_surface) else "芝"
     near_dist_runs = []
     for x in valid:
@@ -597,7 +844,6 @@ def summarize_horse_tendencies(
         else:
             bullets.append(f"距離適性：{surf_short}{target_distance}m前後（±200m）は {rec}。")
 
-    # 3. 季節・時期傾向
     by_season: dict[str, list[dict]] = {}
     for x in valid:
         sea = _season_label(x["date"])
@@ -624,7 +870,6 @@ def summarize_horse_tendencies(
         else:
             bullets.append(f"季節傾向：{sea}に [{w}-{s}-{t}-{o}]（複勝率{int(round(pr * 100))}%）と実績が集中しています。")
 
-    # 4. 馬場状態（良 vs 道悪）
     heavy_runs = [x for x in valid if any(k in x["condition"] for k in ("稍", "重", "不"))]
     if len(heavy_runs) >= 2:
         w, s, t, o, pr = _stats(heavy_runs)
@@ -634,7 +879,6 @@ def summarize_horse_tendencies(
         elif (w + s + t) == 0 and len(heavy_runs) >= 3:
             bullets.append(f"馬場適性：道悪（稍重〜不良）は [{w}-{s}-{t}-{o}] と良馬場向きです。")
 
-    # 5. 脚質傾向（通過順から推定）
     first_corners = []
     for x in valid[:8]:
         m_p = re.match(r"^(\d+)", x["passing"].strip())
@@ -663,6 +907,7 @@ def summarize_horse_tendencies(
         "headline": headline,
         "bullets": bullets[:5],
         "badges": badges[:4],
+        "is_hurdle": False,
     }
 
 
@@ -691,17 +936,39 @@ def analyze_feature_contributions(
     target_base_prob = float(base_probs[pos])
 
     row_src = df_reset.iloc[pos]
-    p1_v = int(row_src.get("prev1_rank", 7))
-    p2_v = int(row_src.get("prev2_rank", 7))
-    p3_v = int(row_src.get("prev3_rank", 7))
-    td_v = float(row_src.get("prev1_time_diff", 0.8))
+    feat_src = feat_df.iloc[pos]
+
+    p1_s = _fmt_rank_opt(row_src.get("prev1_rank"))
+    p2_s = _fmt_rank_opt(row_src.get("prev2_rank"))
+    p3_s = _fmt_rank_opt(row_src.get("prev3_rank"))
+    rank_desc = "過去走データなし（海外・初出走等）" if (p1_s == "-" and p2_s == "-" and p3_s == "-") else f"{p1_s}→{p2_s}→{p3_s}"
+
+    raw_td = row_src.get("prev1_time_diff")
+    td_desc = "データなし" if (raw_td is None or pd.isna(raw_td)) else f"{float(raw_td):.2f}秒差"
+
+    g1_lbl = _grade_num_to_label(feat_src.get("prev1_grade"))
+    gmax_lbl = _grade_num_to_label(feat_src.get("max_prev_grade"))
+    grade_desc = f"前走{g1_lbl} / 最高{gmax_lbl}"
+
+    is_h_race = _safe_float(feat_src.get("is_hurdle_race"), 0.0) > 0.5
+    is_first_h = _safe_float(feat_src.get("is_first_hurdle"), 0.0) > 0.5
+    h_exp = _safe_int(feat_src.get("hurdle_exp_count"), 0)
+    h_avg = feat_src.get("hurdle_prev_avg_rank", np.nan)
+    if is_first_h:
+        hurdle_desc = "初障害（平地から転向）"
+    elif h_exp > 0:
+        avg_txt = f"・平均{float(h_avg):.1f}着" if pd.notna(h_avg) else ""
+        hurdle_desc = f"障害経験{h_exp}戦{avg_txt}"
+    else:
+        hurdle_desc = "データなし"
+
     jk_v = str(row_src.get("jockey_id", "-"))
     tr_v = str(row_src.get("trainer_id", "-"))
-    fr_v = int(row_src.get("frame_num", 1))
-    hn_v = int(row_src.get("horse_num", 1))
-    wc_v = float(row_src.get("weight_carried", 56.0))
-    hw_v = int(row_src.get("horse_weight", 476))
-    wd_v = int(row_src.get("weight_diff", 0))
+    fr_v = _safe_int(row_src.get("frame_num"), 1)
+    hn_v = _safe_int(row_src.get("horse_num"), 1)
+    wc_v = _safe_float(row_src.get("weight_carried"), 56.0)
+    hw_v = _safe_int(row_src.get("horse_weight"), 476)
+    wd_v = _safe_int(row_src.get("weight_diff"), 0)
 
     jockey_cols = [
         c for c in (
@@ -715,17 +982,30 @@ def analyze_feature_contributions(
         c for c in ("trainer_id", "trainer_win_rate", "trainer_place_rate")
         if c in feature_cols
     ]
+    grade_cols = [
+        c for c in ("prev1_grade", "prev2_grade", "prev3_grade", "max_prev_grade", "grade_diff")
+        if c in feature_cols
+    ]
+    hurdle_cols = [
+        c for c in ("is_first_hurdle", "hurdle_exp_count", "hurdle_prev_avg_rank", "flat_to_hurdle")
+        if c in feature_cols
+    ]
 
     groups = [
         {
             "name": "近3走の着順",
-            "cols": ["prev1_rank", "prev2_rank", "prev3_rank", "avg_prev_rank", "best_prev_rank", "rank_trend", "rel_prev_rank"],
-            "desc": f"{p1_v}着→{p2_v}着→{p3_v}着",
+            "cols": ["past_runs_count", "prev1_rank", "prev2_rank", "prev3_rank", "avg_prev_rank", "best_prev_rank", "rank_trend", "rel_prev_rank"],
+            "desc": rank_desc,
+        },
+        {
+            "name": "前走レース格・実績",
+            "cols": grade_cols,
+            "desc": grade_desc,
         },
         {
             "name": "前走タイム差",
             "cols": ["prev1_time_diff", "rel_time_diff"],
-            "desc": f"{td_v:.2f}秒差",
+            "desc": td_desc,
         },
         {
             "name": "騎手実績・適性",
@@ -748,6 +1028,15 @@ def analyze_feature_contributions(
             "desc": f"{wc_v:.1f}kg / {hw_v}kg({wd_v:+d})",
         },
     ]
+    if is_h_race and hurdle_cols:
+        groups.insert(
+            0,
+            {
+                "name": "障害経験・初障害",
+                "cols": hurdle_cols,
+                "desc": hurdle_desc,
+            },
+        )
 
     contribs = []
     for g in groups:
@@ -793,14 +1082,13 @@ def build_signal_explanation(
     exclude_fav1: bool,
 ) -> dict:
     """シグナル（軸・穴注目・紐候補・様子見）と信頼度の判定理由を生成する"""
-    ai_rank = int(row["ai_rank"])
-    pop = int(row["popularity"])
-    win_p = float(row["pred_win_pct"])
-    quin_p = float(row["pred_quinella_pct"])
-    place_p = float(row["pred_place_pct"])
-    ev = float(row["単勝期待値(EV)"])
-    odds = float(row["win_odds"])
-    ability = float(row["ability_score"])
+    ai_rank = _safe_int(row.get("ai_rank"), 1)
+    pop = _safe_int(row.get("popularity"), 1)
+    win_p = _safe_float(row.get("pred_win_pct"), 0.0)
+    place_p = _safe_float(row.get("pred_place_pct"), 0.0)
+    ev = _safe_float(row.get("単勝期待値(EV)"), 0.0)
+    odds = _safe_float(row.get("win_odds"), 10.0)
+    ability = _safe_float(row.get("ability_score"), 50.0)
 
     mkt_implied_pct = (0.80 / max(odds, 1.05)) * 100.0
     gap_pct = win_p - mkt_implied_pct
@@ -880,7 +1168,7 @@ def render_horse_side_panel(
 ):
     """
     出走表の右側に並ぶインライン馬詳細パネルを描画する。
-    「‹ 前の馬 | 1 / N | 次の馬 ›」「✕」「シグナル根拠」「特徴・適性サマリー」「基本」「近5走」を表示。
+    「‹ 前の馬 | 1 / N | 次の馬 ›」「✕」「シグナル根拠」「特徴・適性サマリー（障害特化対応）」「基本」「近5走」を表示。
     """
     ordered_df = race_df.sort_values("ai_rank", ascending=True).reset_index(drop=True)
     total_n = len(ordered_df)
@@ -888,21 +1176,26 @@ def render_horse_side_panel(
     cur_idx = matches[0] if matches else 0
     row = ordered_df.iloc[cur_idx]
 
-    h_num = int(row["horse_num"])
-    h_name = str(row["horse_name"])
+    h_num = _safe_int(row.get("horse_num"), 1)
+    h_name = str(row.get("horse_name", "-"))
     jockey_now = str(row.get("jockey_id", "-"))
-    kinryo_now = float(row.get("weight_carried", 56.0))
+    kinryo_now = _safe_float(row.get("weight_carried"), 56.0)
     trainer_now = str(row.get("trainer_id", "-"))
     venue_now = str(row.get("venue", "東京"))
     surf_now = str(row.get("surface", "芝"))
-    dist_now = int(float(row.get("distance", 2000)))
+    r_title_now = str(row.get("race_title", ""))
+    is_hurdle_race = ("障" in surf_now) or ("障害" in r_title_now)
+    if is_hurdle_race:
+        surf_now = "障害"
+
+    dist_now = _safe_int(row.get("distance"), 3000 if is_hurdle_race else 2000)
     cond_now = str(row.get("track_condition", "良"))
-    pop_now = int(row["popularity"])
-    odds_now = float(row["win_odds"])
-    win_p = float(row["pred_win_pct"])
-    quin_p = float(row["pred_quinella_pct"])
-    place_p = float(row["pred_place_pct"])
-    ev_now = float(row["単勝期待値(EV)"])
+    pop_now = _safe_int(row.get("popularity"), 1)
+    odds_now = _safe_float(row.get("win_odds"), 10.0)
+    win_p = _safe_float(row.get("pred_win_pct"), 0.0)
+    quin_p = _safe_float(row.get("pred_quinella_pct"), 0.0)
+    place_p = _safe_float(row.get("pred_place_pct"), 0.0)
+    ev_now = _safe_float(row.get("単勝期待値(EV)"), 0.0)
 
     exp = build_signal_explanation(row, ordered_df, ev_threshold=ev_threshold, exclude_fav1=exclude_fav1)
 
@@ -912,11 +1205,17 @@ def render_horse_side_panel(
         with h_c1:
             h_name_esc = html.escape(h_name)
             j_esc = html.escape(jockey_now)
+            mode_pill = (
+                '<span style="font-size:0.70rem; color:#047857; background:#ecfdf5; border:1px solid #6ee7b7; '
+                'padding:1px 7px; border-radius:999px; font-weight:800;">障害特化分析</span>'
+                if is_hurdle_race
+                else '<span style="font-size:0.72rem; color:#2563eb; background:#eff6ff; border:1px solid #bfdbfe; '
+                'padding:1px 7px; border-radius:999px; font-weight:700;">KAZUYAN AI</span>'
+            )
             st.markdown(
                 f'<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:2px;">'
                 f'<span style="font-size:1.12rem; font-weight:800; color:#0f172a;">{h_num}番 {h_name_esc}</span>'
-                f'<span style="font-size:0.72rem; color:#2563eb; background:#eff6ff; border:1px solid #bfdbfe; '
-                f'padding:1px 7px; border-radius:999px; font-weight:700;">KAZUYAN AI</span>'
+                f'{mode_pill}'
                 f'</div>'
                 f'<div style="font-size:0.82rem; color:#64748b; margin-bottom:6px;">{j_esc} {kinryo_now:.1f}kg</div>',
                 unsafe_allow_html=True,
@@ -975,7 +1274,7 @@ def render_horse_side_panel(
             f'<div style="display:flex; justify-content:space-between; align-items:center; background:#f8fafc; '
             f'border:1px solid #e2e8f0; border-radius:7px; padding:7px 11px; margin-bottom:8px; font-size:0.84rem;">'
             f'<span><strong>{pop_now}番人気</strong> ／ 単勝 <strong>{odds_now:.1f}倍</strong></span>'
-            f'<span style="color:#dc2626; font-weight:800;">能力値 {float(row["ability_score"]):.1f}</span>'
+            f'<span style="color:#dc2626; font-weight:800;">能力値 {_safe_float(row.get("ability_score"), 50.0):.1f}</span>'
             f'</div>'
             f'<div style="font-size:0.86rem; color:#0f172a; font-weight:700; margin-bottom:8px;">'
             f'勝率 {win_p:.1f}%、2着内率 {quin_p:.1f}%、3着内率 {place_p:.1f}%。</div>',
@@ -1029,7 +1328,7 @@ def render_horse_side_panel(
 
         runs = prof.get("runs", [])
 
-        # 6. 特徴・適性サマリー（コース適性・季節・馬場・脚質）
+        # 6. 特徴・適性サマリー（障害レースは障害コース特化分析、平地は平地コース分析）
         tendency = summarize_horse_tendencies(
             all_runs=runs,
             target_venue=venue_now,
@@ -1037,6 +1336,7 @@ def render_horse_side_panel(
             target_distance=dist_now,
             target_date=date_str,
             target_cond=cond_now,
+            row=row,
         )
         t_head_esc = html.escape(tendency["headline"])
         t_badges_html = "".join(
@@ -1056,8 +1356,9 @@ def render_horse_side_panel(
             f'<ul style="margin:4px 0 0 0; padding-left:17px; font-size:0.77rem; color:#334155; line-height:1.45;">{t_bullets_html}</ul>'
             if t_bullets_html else ""
         )
+        sec_title_tend = "障害コース適性・ローテ診断" if is_hurdle_race else "特徴・適性サマリー"
         st.markdown(
-            '<div style="font-size:0.84rem; font-weight:800; color:#192442; border-left:3.5px solid #047857; padding-left:7px; margin:6px 0 6px 0;">特徴・適性サマリー</div>'
+            f'<div style="font-size:0.84rem; font-weight:800; color:#192442; border-left:3.5px solid #047857; padding-left:7px; margin:6px 0 6px 0;">{sec_title_tend}</div>'
             '<div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:7px; padding:9px 11px; margin-bottom:12px;">'
             f'<div style="font-size:0.82rem; font-weight:800; color:#0f172a; line-height:1.45;">{t_head_esc}</div>'
             f'{badges_row_div}'
@@ -1066,7 +1367,7 @@ def render_horse_side_panel(
             unsafe_allow_html=True,
         )
 
-        # 7. 基本プロフィール
+        # 7. 基本プロフィール（障害戦の場合は「障害」「ローテ」専用行を追加）
         sex_age = prof.get("sex_age") or "-"
         trainer_disp = prof.get("trainer") or trainer_now
         sire = prof.get("sire") or ""
@@ -1077,7 +1378,11 @@ def render_horse_side_panel(
             r0 = runs[0]
             prev_rk_str = str(r0.get("rank", "-"))
             prev_mark = "○ " if prev_rk_str.isdigit() and int(prev_rk_str) <= 3 else ""
-            prev_disp = f"{prev_mark}{prev_rk_str}着（{r0.get('venue', '')}{r0.get('distance', '')}）" if prev_rk_str.isdigit() else prev_rk_str
+            prev_disp = (
+                f"{prev_mark}{prev_rk_str}着（{r0.get('venue', '')}{r0.get('distance', '')}）"
+                if prev_rk_str.isdigit()
+                else f"{prev_rk_str}（{r0.get('venue', '')}{r0.get('distance', '')}）"
+            )
 
             cur_dt = _parse_date_obj(date_str.replace("-", "/"))
             prev_dt = _parse_date_obj(r0.get("date_full", ""))
@@ -1107,24 +1412,54 @@ def render_horse_side_panel(
             else:
                 recent_disp = "-"
         else:
-            p1_fb = int(row.get("prev1_rank", 7))
-            prev_disp = f"{p1_fb}着（出馬表データ）"
+            p1_fb_str = _fmt_rank_opt(row.get("prev1_rank"))
+            prev_disp = f"{p1_fb_str}（出馬表データ）" if p1_fb_str != "-" else "海外・初出走（データなし）"
             gap_disp = "-"
             jk_disp = jockey_now
             recent_disp = "-"
 
         career_disp = prof.get("career") or "-"
 
-        basic_rows = [
-            ("性齢", sex_age),
-            ("厩舎", trainer_disp),
-            ("血統", blood_disp),
-            ("前走", prev_disp),
-            ("間隔", gap_disp),
-            ("騎手", jk_disp),
-            ("近走", recent_disp),
-            ("通算", career_disp),
-        ]
+        if is_hurdle_race:
+            h_runs_list = tendency.get("hurdle_runs", [])
+            tot_h = tendency.get("total_hurdle_count", 0)
+            cur_ctype = _hurdle_course_type(venue_now)
+            if tot_h == 0:
+                hurdle_career_disp = f"初障害（平地から転向 / 今回 {venue_now}・{cur_ctype}）"
+            elif h_runs_list:
+                hw = sum(1 for x in h_runs_list if x["rank"] == 1)
+                hs = sum(1 for x in h_runs_list if x["rank"] == 2)
+                ht = sum(1 for x in h_runs_list if x["rank"] == 3)
+                ho = len(h_runs_list) - (hw + hs + ht)
+                hp_pct = int(round((hw + hs + ht) / len(h_runs_list) * 100))
+                step_tag = "【障害2戦目】" if tot_h == 1 else f"【障害{tot_h}戦】"
+                hurdle_career_disp = f"{step_tag} [{hw}-{hs}-{ht}-{ho}]（複勝率{hp_pct}%）"
+            else:
+                hurdle_career_disp = f"障害経験 {tot_h}戦"
+
+            rote_disp = f"{gap_disp} / 舞台: {venue_now}({cur_ctype})" if cur_ctype else gap_disp
+            basic_rows = [
+                ("障害", hurdle_career_disp),
+                ("ローテ", rote_disp),
+                ("性齢", sex_age),
+                ("厩舎", trainer_disp),
+                ("血統", blood_disp),
+                ("前走", prev_disp),
+                ("騎手", jk_disp),
+                ("通算", career_disp),
+            ]
+        else:
+            basic_rows = [
+                ("性齢", sex_age),
+                ("厩舎", trainer_disp),
+                ("血統", blood_disp),
+                ("前走", prev_disp),
+                ("間隔", gap_disp),
+                ("騎手", jk_disp),
+                ("近走", recent_disp),
+                ("通算", career_disp),
+            ]
+
         basic_html_rows = "".join(
             f'<tr>'
             f'<td style="color:#64748b; width:46px; padding:3px 4px; font-weight:600; vertical-align:top;">{k}</td>'
@@ -1138,7 +1473,7 @@ def render_horse_side_panel(
             unsafe_allow_html=True,
         )
 
-        # 8. 近5走セクション
+        # 8. 近5走セクション（障害戦の走は緑ハイライトで区別）
         st.markdown(
             '<div style="font-size:0.84rem; font-weight:800; color:#192442; border-left:3.5px solid #2563eb; padding-left:7px; margin:8px 0 6px 0;">近5走</div>',
             unsafe_allow_html=True,
@@ -1150,7 +1485,10 @@ def render_horse_side_panel(
             for r in runs[:5]:
                 d_s = html.escape(_short_date(r.get("date_full", ""), ref_year=ref_y))
                 v_s = html.escape(str(r.get("venue", "-")))
-                dist_s = html.escape(str(r.get("distance", "-")))
+                dist_raw_s = str(r.get("distance", "-"))
+                is_h_run = dist_raw_s.startswith("障") or ("障害" in str(r.get("race_name", "")))
+                row_bg_style = "background-color:#ecfdf5;" if (is_hurdle_race and is_h_run) else ""
+                dist_s = html.escape(dist_raw_s)
                 cond_s = html.escape(str(r.get("condition", "-")))
                 rk_raw = str(r.get("rank", "-"))
                 hd_raw = str(r.get("head", ""))
@@ -1169,7 +1507,7 @@ def render_horse_side_panel(
                 wt_s = html.escape(str(r.get("weight", "-") or "-"))
 
                 tr_parts.append(
-                    '<tr style="border-bottom:1px solid #f1f5f9;">'
+                    f'<tr style="border-bottom:1px solid #f1f5f9; {row_bg_style}">'
                     f'<td style="padding:4px 2px; color:#475569;">{d_s}</td>'
                     f'<td style="padding:4px 2px; color:#0f172a; font-weight:600;">{v_s}</td>'
                     f'<td style="padding:4px 2px; color:#0f172a;">{dist_s}</td>'
@@ -1196,7 +1534,7 @@ def render_horse_side_panel(
             )
             st.markdown(past_tbl_html, unsafe_allow_html=True)
         else:
-            st.caption("過去5走の詳細データが見つかりませんでした（新馬・初出走、または取得制限の可能性があります）。")
+            st.caption("過去5走の詳細データが見つかりませんでした（海外馬・初出走、または取得制限の可能性があります）。")
 
         if prof.get("horse_url"):
             st.link_button("netkeibaで全戦績を見る", url=prof["horse_url"], width="stretch")
