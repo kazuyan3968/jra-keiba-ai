@@ -2,12 +2,13 @@ from datetime import date, datetime
 import importlib
 from importlib.util import module_from_spec, spec_from_file_location
 import html
+import json
 import os
 import re
-from urllib.parse import urlencode
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 import harville_calculator
 import win5_engine
 import horse_detail_view
@@ -181,6 +182,17 @@ div[data-testid="stDeployButton"] { display: none; }
     font-size: 1.45rem !important; font-weight: 800 !important; letter-spacing: 0.04em !important;
 }
 
+/* 出走表直下の隠しトリガーボタン行を視覚的にゼロ高さにする */
+.hidden-horse-triggers + div[data-testid="stHorizontalBlock"] {
+    height: 0px !important;
+    min-height: 0px !important;
+    overflow: hidden !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
 .shutuba-wrapper {
     background: #ffffff; border-radius: 10px; overflow-x: auto;
     box-shadow: 0 2px 8px rgba(0,0,0,0.06); border: 1px solid #e2e8f0; margin-bottom: 20px;
@@ -273,6 +285,33 @@ div[data-testid="stDeployButton"] { display: none; }
 @st.cache_resource
 def load_artifact(model_mtime: float):
     return train_model.load_model_artifact("models/keiba_lgbm.pkl")
+
+
+@st.cache_data(ttl=60)
+def load_tuned_strategy(cfg_mtime: float) -> dict:
+    """08_backtest_and_tune.py が生成した最適買い目設定があれば自動読み込みする"""
+    cfg_path = os.path.join("models", "tuned_strategy.json")
+    default_cfg = {
+        "ai_weight": 0.75,
+        "place_blend": 0.50,
+        "max_axis_odds": 25.0,
+        "ev_threshold": 1.15,
+        "is_tuned": False,
+    }
+    if not os.path.exists(cfg_path):
+        return default_cfg
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        return {
+            "ai_weight": float(raw.get("ai_weight", 0.75)),
+            "place_blend": float(raw.get("place_blend", 0.50)),
+            "max_axis_odds": float(raw.get("max_axis_odds", 25.0)),
+            "ev_threshold": float(raw.get("ev_threshold", 1.15)),
+            "is_tuned": True,
+        }
+    except Exception:
+        return default_cfg
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -373,16 +412,6 @@ def load_race_into_session(
         st.session_state["selected_detail_horse"] = None
 
 
-def _get_query_param(key: str, default: str = "") -> str:
-    try:
-        val = st.query_params.get(key, default)
-        if isinstance(val, list):
-            return str(val[0]) if val else default
-        return str(val) if val is not None else default
-    except Exception:
-        return default
-
-
 def _detect_banner_grade_style(race_title: str, is_hurdle: bool = False) -> tuple[str, str]:
     """レース名・障害フラグからグレードを判定し、(追加CSSクラス, グレードバッジHTML) を返す"""
     t = str(race_title or "")
@@ -402,10 +431,10 @@ def _detect_banner_grade_style(race_title: str, is_hurdle: bool = False) -> tupl
     return "race-banner", ""
 
 
-def select_safe_axis_horse_num(df_sorted: pd.DataFrame, exclude_fav1: bool, max_axis_odds: float = 30.0) -> int | None:
+def select_safe_axis_horse_num(df_sorted: pd.DataFrame, exclude_fav1: bool, max_axis_odds: float = 25.0) -> int | None:
     """
     単勝50倍超などの超大穴を軸にしない安全装置。
-    単勝 max_axis_odds（初期30倍）以内 → なければ50倍以内 → なければ最上位からAI最上位の1頭を軸として選ぶ。
+    単勝 max_axis_odds 以内 → なければ50倍以内 → なければ最上位からAI最上位の1頭を軸として選ぶ。
     """
     pool = df_sorted.copy()
     if exclude_fav1:
@@ -421,75 +450,6 @@ def select_safe_axis_horse_num(df_sorted: pd.DataFrame, exclude_fav1: bool, max_
     return int(pool.iloc[0]["horse_num"]) if not pool.empty else None
 
 
-# ==============================================================================
-# 馬名クリック（同一画面インライン表示）のクエリパラメータ復元処理
-# ==============================================================================
-q_horse = _get_query_param("horse", "")
-if q_horse.isdigit():
-    st.session_state["selected_detail_horse"] = int(q_horse)
-
-    q_rid = _get_query_param("race_id", "")
-    q_date = _get_query_param("date", "")
-    q_mode = _get_query_param("mode", "")
-    q_style = _get_query_param("style", "")
-    q_aiw = _get_query_param("ai_w", "")
-    q_ev = _get_query_param("ev_th", "")
-    q_ex1 = _get_query_param("ex1", "")
-
-    if q_mode in ("200", "300", "500", "2000"):
-        st.session_state["selected_budget_mode"] = q_mode
-    if q_style in ("balanced", "solid", "upset"):
-        st.session_state["_init_style_mode"] = q_style
-    if q_aiw:
-        try:
-            st.session_state["_init_ai_weight"] = float(q_aiw)
-        except ValueError:
-            pass
-    if q_ev:
-        try:
-            st.session_state["_init_ev_threshold"] = float(q_ev)
-        except ValueError:
-            pass
-    if q_ex1 in ("0", "1"):
-        st.session_state["_init_exclude_fav1"] = (q_ex1 == "1")
-
-    if q_date:
-        st.session_state["fetched_race_date"] = q_date
-        if not st.session_state.get("fetched_race_list"):
-            try:
-                r_list_cached = _cached_fetch_race_list(q_date)
-                if r_list_cached:
-                    st.session_state["fetched_race_list"] = r_list_cached
-            except Exception:
-                pass
-
-    if q_rid and st.session_state.get("selected_race_id") != q_rid:
-        r_list_now = st.session_state.get("fetched_race_list", [])
-        hit_item = next((r for r in r_list_now if r["race_id"] == q_rid), None)
-        if hit_item is None:
-            v_map = {
-                "01": "札幌", "02": "函館", "03": "福島", "04": "新潟", "05": "東京",
-                "06": "中山", "07": "中京", "08": "京都", "09": "阪神", "10": "小倉",
-            }
-            v_nm = v_map.get(q_rid[4:6], "東京") if len(q_rid) >= 6 else "東京"
-            r_nm = int(q_rid[-2:]) if len(q_rid) >= 2 and q_rid[-2:].isdigit() else 11
-            hit_item = {"race_id": q_rid, "venue": v_nm, "race_num": r_nm}
-        try:
-            load_race_into_session(
-                hit_item,
-                q_date or date.today().strftime("%Y-%m-%d"),
-                force_refresh=False,
-                keep_detail_horse=True,
-            )
-        except Exception:
-            pass
-
-    try:
-        st.query_params.clear()
-    except Exception:
-        pass
-
-
 model_path = "models/keiba_lgbm.pkl"
 model_mtime = os.path.getmtime(model_path) if os.path.exists(model_path) else 0.0
 artifact = load_artifact(model_mtime)
@@ -497,6 +457,10 @@ model = artifact["model"]
 feature_cols = artifact["feature_cols"]
 category_maps = artifact["category_maps"]
 train_status = get_training_data_status(artifact, model_mtime)
+
+tuned_path = os.path.join("models", "tuned_strategy.json")
+tuned_mtime = os.path.getmtime(tuned_path) if os.path.exists(tuned_path) else 0.0
+tuned_cfg = load_tuned_strategy(tuned_mtime)
 
 # ==============================================================================
 # サイドバー：開催日＆レース取得・設定
@@ -557,18 +521,18 @@ if race_list:
                 st.sidebar.error(f"取得エラー: {e}")
 
 st.sidebar.header("2. 狙い方・バランス調整")
+if tuned_cfg.get("is_tuned"):
+    st.sidebar.caption("※ バックテスト最適化済みの初期値を適用中")
+
 style_options = [
     "標準バランス（実力軸＋妙味中穴）",
     "堅実重視（的中率優先）",
     "穴狙い特化（高配当EV優先）",
 ]
-style_code_to_idx = {"balanced": 0, "solid": 1, "upset": 2}
-init_style_idx = style_code_to_idx.get(st.session_state.pop("_init_style_mode", "balanced"), 0)
-
 style_label = st.sidebar.radio(
     "狙い方スタイル",
     style_options,
-    index=init_style_idx,
+    index=0,
 )
 style_map = {
     "標準バランス（実力軸＋妙味中穴）": "balanced",
@@ -577,24 +541,20 @@ style_map = {
 }
 selected_style_mode = style_map[style_label]
 
-# AI独自度の初期値を0.80（AI 80%＋市場オッズ20%）に設定し国際G1等のデータ欠損暴走を防止
-init_ai_w = float(st.session_state.pop("_init_ai_weight", 0.80))
 ai_weight = st.sidebar.slider(
     "AI独自度（低いほど実オッズの実力評価を加味）",
     min_value=0.40,
     max_value=1.00,
-    value=float(np.clip(init_ai_w, 0.40, 1.00)),
+    value=float(np.clip(tuned_cfg.get("ai_weight", 0.75), 0.40, 1.00)),
     step=0.05,
 )
-init_ex1 = bool(st.session_state.pop("_init_exclude_fav1", False))
-exclude_fav1 = st.sidebar.checkbox("単勝1番人気を軸・BOXから除外", value=init_ex1)
+exclude_fav1 = st.sidebar.checkbox("単勝1番人気を軸・BOXから除外", value=False)
 
-init_ev_th = float(st.session_state.pop("_init_ev_threshold", 1.15))
 ev_threshold = st.sidebar.slider(
     "期待値（EV）下限",
     min_value=0.80,
     max_value=2.50,
-    value=float(np.clip(init_ev_th, 0.80, 2.50)),
+    value=float(np.clip(tuned_cfg.get("ev_threshold", 1.15), 0.80, 2.50)),
     step=0.05,
 )
 
@@ -624,8 +584,18 @@ mkt_prob = mkt_raw / mkt_raw.sum()
 blended_prob = (ai_weight * ai_pure_prob) + ((1.0 - ai_weight) * mkt_prob)
 race_df["win_prob"] = blended_prob / blended_prob.sum()
 
-# 2. ハービル公式による全券種確率＆期待値の算出
+# 2. ハービル公式 ＋ 3着内（複勝）モデルのブレンド算出
 race_df = calculate_horse_place_probs(race_df, prob_col="win_prob")
+if hasattr(train_model, "predict_calibrated_place_probs"):
+    ai_place_prob = train_model.predict_calibrated_place_probs(race_df, artifact)
+    if ai_place_prob is not None and len(ai_place_prob) == len(race_df):
+        pl_blend = float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0))
+        harv_pl = race_df["pred_place_pct"].to_numpy(dtype=float) / 100.0
+        merged_pl = (pl_blend * ai_place_prob) + ((1.0 - pl_blend) * harv_pl)
+        target_pl_sum = min(3.0, float(len(race_df)))
+        merged_pl = np.clip(merged_pl * (target_pl_sum / max(merged_pl.sum(), 1e-9)), 0.005, 0.96)
+        race_df["pred_place_pct"] = (merged_pl * 100.0).round(2)
+
 pairs_df = calculate_pair_probabilities(race_df, prob_col="win_prob", pair_odds_df=pair_odds_df)
 exacta_df = calculate_exacta_probabilities(race_df, prob_col="win_prob", exacta_odds_df=exacta_odds_df)
 trio_df = calculate_trio_probabilities(race_df, prob_col="win_prob", trio_odds_df=trio_odds_df)
@@ -676,8 +646,9 @@ race_df["ai_rank"] = np.arange(1, len(race_df) + 1)
 marks = ["◎", "○", "▲", "△", "☆"]
 race_df["印"] = [marks[i] if i < len(marks) else "--" for i in range(len(race_df))]
 
-# 安全装置付きの軸馬1頭を決定（単勝30倍以内優先、50倍超の超大穴は軸にしない）
-safe_axis_horse_num = select_safe_axis_horse_num(race_df, exclude_fav1=exclude_fav1, max_axis_odds=30.0)
+# 安全装置付きの軸馬1頭を決定
+max_ax_odds_cfg = float(tuned_cfg.get("max_axis_odds", 25.0))
+safe_axis_horse_num = select_safe_axis_horse_num(race_df, exclude_fav1=exclude_fav1, max_axis_odds=max_ax_odds_cfg)
 
 
 def get_signal_and_conf(row, axis_h_num: int | None) -> tuple[str, str]:
@@ -715,7 +686,7 @@ race_df["signal_html"] = sigs
 race_df["conf_html"] = confs
 
 # ==============================================================================
-# トップナビゲーションバー（ブランド名: KAZUYAN AI）
+# トップナビゲーションバー
 # ==============================================================================
 data_pill_cls = "nav-pill-real" if train_status["is_real"] else "nav-pill-warn"
 style_short_badge = style_label.split("（")[0]
@@ -871,7 +842,7 @@ with tab_main:
             st.caption("※ 過去日や週末のレースを選ぶ場合は、左上の「>」からサイドバーを開いて開催日を選択してください。")
 
     # ==========================================================================
-    # レース情報バナー（G1は黄金色・G2は紅・G3は緑・障害戦は深緑で自動切替）
+    # レース情報バナー
     # ==========================================================================
     raw_title_val = (
         str(r_info["race_title"]).strip()
@@ -1128,7 +1099,7 @@ with tab_main:
             )
 
     # ==========================================================================
-    # 買い目保存 ＆ 即PAT連携アクションバー（200円モード完全対応）
+    # 買い目保存 ＆ 即PAT連携アクションバー
     # ==========================================================================
     if current_mode == "200":
         proxy_modes = dict(budget_modes)
@@ -1177,144 +1148,191 @@ with tab_main:
         st.code(ipat_data["ipat_csv"].strip(), language="text")
 
     # ==========================================================================
-    # 出走表 ＋ 右側インライン詳細パネル（枠番列なし・枠色バッジで馬番表示）
+    # 出走表 ＋ 右側インライン詳細パネル（@st.fragment によりリロードなしで部分更新）
     # ==========================================================================
-    valid_horse_nums = set(race_df["horse_num"].astype(int).tolist())
-    sel_detail_h = st.session_state.get("selected_detail_horse")
-    if sel_detail_h is not None and int(sel_detail_h) not in valid_horse_nums:
-        sel_detail_h = None
-        st.session_state["selected_detail_horse"] = None
+    @st.fragment
+    def render_shutuba_and_detail_fragment(
+        df_view: pd.DataFrame,
+        rid_str: str,
+        date_val_str: str,
+        ev_th_val: float,
+        ex_fav1_val: bool,
+    ):
+        valid_horse_nums = set(df_view["horse_num"].astype(int).tolist())
+        sel_detail_h = st.session_state.get("selected_detail_horse")
+        if sel_detail_h is not None and int(sel_detail_h) not in valid_horse_nums:
+            sel_detail_h = None
+            st.session_state["selected_detail_horse"] = None
 
-    hdr_c1, hdr_c2 = st.columns([2.2, 1.4])
-    with hdr_c1:
-        st.markdown(
-            f"### 出走表 <span style='font-size:0.86rem; color:#64748b; font-weight:600;'>{len(race_df)}頭（馬名クリックで右側に詳細・近5走を表示）</span>",
-            unsafe_allow_html=True,
-        )
-    with hdr_c2:
-        quick_opts = ["馬詳細パネルを開く（AI順位順）"] + [
-            f"AI{int(r['ai_rank'])}位 | {int(r['horse_num']):02d} {r['horse_name']}"
-            for _, r in race_df.iterrows()
-        ]
-        quick_idx = 0
-        if sel_detail_h is not None:
-            for q_i, (_, r_q) in enumerate(race_df.iterrows(), start=1):
-                if int(r_q["horse_num"]) == int(sel_detail_h):
-                    quick_idx = q_i
-                    break
-
-        quick_key = f"quick_horse_sel_{race_id_str}"
-        expected_q = quick_opts[quick_idx]
-        if st.session_state.get(quick_key) != expected_q:
-            st.session_state[quick_key] = expected_q
-
-        def _on_quick_horse_change(q_key: str, default_opt: str):
-            val = st.session_state.get(q_key, default_opt)
-            if val == default_opt:
-                st.session_state["selected_detail_horse"] = None
-            else:
-                st.session_state["selected_detail_horse"] = int(val.split("|")[1].strip().split()[0])
-
-        st.selectbox(
-            "馬詳細クイック切替",
-            quick_opts,
-            key=quick_key,
-            label_visibility="collapsed",
-            on_change=_on_quick_horse_change,
-            args=(quick_key, quick_opts[0]),
-        )
-
-    table_rows_html = []
-    for _, r in race_df.iterrows():
-        ai_rank = int(r["ai_rank"])
-        waku = int(np.clip(r["frame_num"], 1, 8))
-        umaban = int(r["horse_num"])
-        is_sel_row = (sel_detail_h is not None and int(sel_detail_h) == umaban)
-
-        base_row_cls = "row-rank-1" if ai_rank == 1 else ("row-rank-2" if ai_rank == 2 else ("row-rank-3" if ai_rank == 3 else ""))
-        row_cls = f"{base_row_cls} row-selected".strip() if is_sel_row else base_row_cls
-
-        ability = float(r["ability_score"])
-        bar_pct = int(np.clip((ability - 35.0) / (75.0 - 35.0) * 100.0, 8, 100))
-        if ability >= 56.0:
-            bar_color = "#dc2626"
-        elif ability >= 50.0:
-            bar_color = "#f97316"
-        else:
-            bar_color = "#2563eb"
-
-        prob_cls = "prob-hot" if ai_rank == 1 else ("prob-warm" if ai_rank == 2 else "prob-norm")
-        ev_val = float(r["単勝期待値(EV)"])
-        ev_style = "color:#dc2626; font-weight:800;" if ev_val >= ev_threshold else "color:#475569; font-weight:600;"
-
-        detail_qs = urlencode({
-            "horse": str(umaban),
-            "race_id": race_id_str,
-            "date": current_date_str,
-            "mode": current_mode,
-            "style": selected_style_mode,
-            "ai_w": f"{ai_weight:.2f}",
-            "ev_th": f"{ev_threshold:.2f}",
-            "ex1": "1" if exclude_fav1 else "0",
-        })
-        detail_href = f"?{detail_qs}"
-        mark_esc = html.escape(str(r["印"]))
-        hname_esc = html.escape(str(r["horse_name"]))
-        jock_esc = html.escape(str(r["jockey_id"]))
-
-        row_str = (
-            f'<tr class="{row_cls}">'
-            f'<td><div class="pop-tag">{int(r["popularity"])}人気</div><div class="odds-val">{float(r["win_odds"]):.1f}</div></td>'
-            f'<td style="font-weight:800;">{ai_rank}</td>'
-            f'<td><span class="waku-badge waku-{waku}">{umaban}</span></td>'
-            f'<td><span class="mark-badge">{mark_esc}</span></td>'
-            f'<td class="horse-cell">'
-            f'<div class="horse-title"><a class="horse-link" href="{detail_href}" target="_self">{hname_esc}</a></div>'
-            f'<div class="jockey-sub">{jock_esc} &nbsp; {float(r["weight_carried"]):.1f}</div></td>'
-            f'<td>{r["signal_html"]}</td>'
-            f'<td>{r["conf_html"]}</td>'
-            f'<td><div class="ability-wrap"><span class="ability-num">{ability:.1f}</span>'
-            f'<div class="bar-bg"><div class="bar-fill" style="width:{bar_pct}%; background:{bar_color};"></div></div></div></td>'
-            f'<td class="{prob_cls}">{float(r["pred_win_pct"]):.1f}%</td>'
-            f'<td class="{prob_cls}">{float(r["pred_quinella_pct"]):.1f}%</td>'
-            f'<td class="{prob_cls}">{float(r["pred_place_pct"]):.1f}%</td>'
-            f'<td style="{ev_style}">{ev_val:.2f}</td>'
-            f'</tr>'
-        )
-        table_rows_html.append(row_str)
-
-    tbody_str = "".join(table_rows_html)
-    shutuba_html = (
-        '<div class="shutuba-wrapper"><table class="shutuba-table">'
-        '<thead><tr>'
-        '<th>単勝オッズ ▼</th><th>AI順位 ▼</th><th>馬番</th><th>印</th>'
-        '<th style="text-align:left; padding-left:10px;">馬名 / 騎手 ▼</th>'
-        '<th>シグナル</th><th>信頼度</th><th>能力値 ▼</th>'
-        '<th>勝率 ▼</th><th>2着内率 ▼</th><th>3着内率 ▼</th><th>単勝EV ▼</th>'
-        '</tr></thead>'
-        f'<tbody>{tbody_str}</tbody>'
-        '</table></div>'
-    )
-
-    if sel_detail_h is not None:
-        col_tbl, col_panel = st.columns([1.62, 1.0], gap="medium")
-        with col_tbl:
-            st.markdown(shutuba_html, unsafe_allow_html=True)
-        with col_panel:
-            horse_detail_view.render_horse_side_panel(
-                race_df=race_df,
-                selected_horse_num=int(sel_detail_h),
-                race_id=race_id_str,
-                date_str=str(r_info["date"]),
-                ev_threshold=ev_threshold,
-                exclude_fav1=exclude_fav1,
-                model=model,
-                feature_cols=feature_cols,
-                category_maps=category_maps,
-                train_model=train_model,
+        hdr_c1, hdr_c2 = st.columns([2.2, 1.4])
+        with hdr_c1:
+            st.markdown(
+                f"### 出走表 <span style='font-size:0.86rem; color:#64748b; font-weight:600;'>{len(df_view)}頭（馬名クリックでリロードなしに右側に詳細・コース相性を表示）</span>",
+                unsafe_allow_html=True,
             )
-    else:
-        st.markdown(shutuba_html, unsafe_allow_html=True)
+        with hdr_c2:
+            quick_opts = ["馬詳細パネルを開く（AI順位順）"] + [
+                f"AI{int(r['ai_rank'])}位 | {int(r['horse_num']):02d} {r['horse_name']}"
+                for _, r in df_view.iterrows()
+            ]
+            quick_idx = 0
+            if sel_detail_h is not None:
+                for q_i, (_, r_q) in enumerate(df_view.iterrows(), start=1):
+                    if int(r_q["horse_num"]) == int(sel_detail_h):
+                        quick_idx = q_i
+                        break
+
+            quick_key = f"quick_horse_sel_{rid_str}"
+            expected_q = quick_opts[quick_idx]
+            if st.session_state.get(quick_key) != expected_q:
+                st.session_state[quick_key] = expected_q
+
+            def _on_quick_horse_change(q_key: str, default_opt: str):
+                val = st.session_state.get(q_key, default_opt)
+                if val == default_opt:
+                    st.session_state["selected_detail_horse"] = None
+                else:
+                    st.session_state["selected_detail_horse"] = int(val.split("|")[1].strip().split()[0])
+
+            st.selectbox(
+                "馬詳細クイック切替",
+                quick_opts,
+                key=quick_key,
+                label_visibility="collapsed",
+                on_change=_on_quick_horse_change,
+                args=(quick_key, quick_opts[0]),
+            )
+
+        # 出走表内の馬名リンククリックをリロードなしでフラグメントへ伝えるゼロ高さボタン群
+        st.markdown('<div class="hidden-horse-triggers"></div>', unsafe_allow_html=True)
+        trig_cols = st.columns(max(1, len(df_view)))
+        for idx_t, (_, r_t) in enumerate(df_view.iterrows()):
+            u_t = int(r_t["horse_num"])
+            with trig_cols[idx_t]:
+                if st.button(f"__PICK_H_{u_t}__", key=f"frag_pick_h_{rid_str}_{u_t}"):
+                    st.session_state["selected_detail_horse"] = u_t
+                    sel_detail_h = u_t
+
+        table_rows_html = []
+        for _, r in df_view.iterrows():
+            ai_rank = int(r["ai_rank"])
+            waku = int(np.clip(r["frame_num"], 1, 8))
+            umaban = int(r["horse_num"])
+            is_sel_row = (sel_detail_h is not None and int(sel_detail_h) == umaban)
+
+            base_row_cls = "row-rank-1" if ai_rank == 1 else ("row-rank-2" if ai_rank == 2 else ("row-rank-3" if ai_rank == 3 else ""))
+            row_cls = f"{base_row_cls} row-selected".strip() if is_sel_row else base_row_cls
+
+            ability = float(r["ability_score"])
+            bar_pct = int(np.clip((ability - 35.0) / (75.0 - 35.0) * 100.0, 8, 100))
+            if ability >= 56.0:
+                bar_color = "#dc2626"
+            elif ability >= 50.0:
+                bar_color = "#f97316"
+            else:
+                bar_color = "#2563eb"
+
+            prob_cls = "prob-hot" if ai_rank == 1 else ("prob-warm" if ai_rank == 2 else "prob-norm")
+            ev_val = float(r["単勝期待値(EV)"])
+            ev_style = "color:#dc2626; font-weight:800;" if ev_val >= ev_th_val else "color:#475569; font-weight:600;"
+
+            mark_esc = html.escape(str(r["印"]))
+            hname_esc = html.escape(str(r["horse_name"]))
+            jock_esc = html.escape(str(r["jockey_id"]))
+
+            row_str = (
+                f'<tr class="{row_cls}">'
+                f'<td><div class="pop-tag">{int(r["popularity"])}人気</div><div class="odds-val">{float(r["win_odds"]):.1f}</div></td>'
+                f'<td style="font-weight:800;">{ai_rank}</td>'
+                f'<td><span class="waku-badge waku-{waku}">{umaban}</span></td>'
+                f'<td><span class="mark-badge">{mark_esc}</span></td>'
+                f'<td class="horse-cell">'
+                f'<div class="horse-title"><a class="horse-link" href="javascript:void(0);" data-horse="{umaban}">{hname_esc}</a></div>'
+                f'<div class="jockey-sub">{jock_esc} &nbsp; {float(r["weight_carried"]):.1f}</div></td>'
+                f'<td>{r["signal_html"]}</td>'
+                f'<td>{r["conf_html"]}</td>'
+                f'<td><div class="ability-wrap"><span class="ability-num">{ability:.1f}</span>'
+                f'<div class="bar-bg"><div class="bar-fill" style="width:{bar_pct}%; background:{bar_color};"></div></div></div></td>'
+                f'<td class="{prob_cls}">{float(r["pred_win_pct"]):.1f}%</td>'
+                f'<td class="{prob_cls}">{float(r["pred_quinella_pct"]):.1f}%</td>'
+                f'<td class="{prob_cls}">{float(r["pred_place_pct"]):.1f}%</td>'
+                f'<td style="{ev_style}">{ev_val:.2f}</td>'
+                f'</tr>'
+            )
+            table_rows_html.append(row_str)
+
+        tbody_str = "".join(table_rows_html)
+        shutuba_html = (
+            '<div class="shutuba-wrapper"><table class="shutuba-table">'
+            '<thead><tr>'
+            '<th>単勝オッズ ▼</th><th>AI順位 ▼</th><th>馬番</th><th>印</th>'
+            '<th style="text-align:left; padding-left:10px;">馬名 / 騎手 ▼</th>'
+            '<th>シグナル</th><th>信頼度</th><th>能力値 ▼</th>'
+            '<th>勝率 ▼</th><th>2着内率 ▼</th><th>3着内率 ▼</th><th>単勝EV ▼</th>'
+            '</tr></thead>'
+            f'<tbody>{tbody_str}</tbody>'
+            '</table></div>'
+        )
+
+        if sel_detail_h is not None:
+            col_tbl, col_panel = st.columns([1.62, 1.0], gap="medium")
+            with col_tbl:
+                st.markdown(shutuba_html, unsafe_allow_html=True)
+            with col_panel:
+                horse_detail_view.render_horse_side_panel(
+                    race_df=df_view,
+                    selected_horse_num=int(sel_detail_h),
+                    race_id=rid_str,
+                    date_str=date_val_str,
+                    ev_threshold=ev_th_val,
+                    exclude_fav1=ex_fav1_val,
+                    model=model,
+                    feature_cols=feature_cols,
+                    category_maps=category_maps,
+                    train_model=train_model,
+                )
+        else:
+            st.markdown(shutuba_html, unsafe_allow_html=True)
+
+        # リロードなしでテーブル内の馬名クリックを拾うJSブリッジ
+        components.html(
+            """
+            <script>
+            (function() {
+                try {
+                    const doc = window.parent.document;
+                    if (!doc.__kazuyanHorseClickBound) {
+                        doc.__kazuyanHorseClickBound = true;
+                        doc.addEventListener('click', function(e) {
+                            const link = e.target.closest('a.horse-link[data-horse]');
+                            if (!link) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const hNum = link.getAttribute('data-horse');
+                            const targetLabel = '__PICK_H_' + hNum + '__';
+                            const buttons = doc.querySelectorAll('button');
+                            for (const btn of buttons) {
+                                if (btn.innerText && btn.innerText.trim() === targetLabel) {
+                                    btn.click();
+                                    break;
+                                }
+                            }
+                        }, true);
+                    }
+                } catch (err) {}
+            })();
+            </script>
+            """,
+            height=0,
+        )
+
+    render_shutuba_and_detail_fragment(
+        df_view=race_df,
+        rid_str=race_id_str,
+        date_val_str=str(r_info["date"]),
+        ev_th_val=ev_threshold,
+        ex_fav1_val=exclude_fav1,
+    )
 
     # ==========================================================================
     # 券種別 詳細データ一覧タブ
@@ -1634,8 +1652,9 @@ with tab_help:
         f'<p style="margin-bottom:8px;"><strong>ステータス：</strong> {t_badge_esc}</p>'
         f'<p style="color:#475569; margin-bottom:10px;">{t_detail_esc}</p>'
         '<div class="formula-box">'
-        '直近開催分を安全に追記して再学習するコマンド:<br>'
-        'python update_recent_data.py --start-date 2026-11-28 --end-date 2026-11-29 --min-race-num 1'
+        '直近開催分を安全に追記して再学習＆買い目自動チューニングするコマンド:<br>'
+        'python update_recent_data.py --start-date 2026-11-28 --end-date 2026-11-29 --min-race-num 1<br>'
+        'python 08_backtest_and_tune.py'
         '</div>'
         '</div>'
         '<div class="help-card">'
@@ -1643,7 +1662,7 @@ with tab_help:
         '<table class="help-table">'
         '<thead><tr><th>機能・ボタン</th><th>動作内容</th></tr></thead>'
         '<tbody>'
-        '<tr><td><strong>出走表の馬名クリック</strong></td><td>別ウィンドウを開かず、出走表の右側に馬詳細パネルが表示されます。シグナル判定理由・AI特徴量寄与度・適性サマリー（障害戦は障害コース特化診断）・基本情報・近5走成績を一覧でき、「‹ 前の馬 / 次の馬 ›」で全頭を素早く確認できます。</td></tr>'
+        '<tr><td><strong>出走表の馬名クリック</strong></td><td>ページ全体を再読み込み（リロード）せず、出走表の右側に馬詳細パネルだけを部分表示します。スクロール位置を保ったまま「‹ 前の馬 / 次の馬 ›」で全頭を素早く確認できます。</td></tr>'
         '<tr><td><strong>開催馬場ボタン（東京・京都 等）</strong></td><td>開催日のレース一覧を取得すると、当日の開催場が丸角ボタンで並びます。タップするだけで別会場の同R（またはメインR）へ即座に切り替わります。</td></tr>'
         '<tr><td><strong>← 前R / 1R〜12R / 次R →</strong></td><td>選択中の競馬場の前後のレースや指定R番号へワンタップで移動し、出馬表と全オッズを自動取得します。</td></tr>'
         '<tr><td><strong>最新更新</strong></td><td>発走直前のオッズ変動を取り込むため、現在表示しているレースのオッズを再取得します。</td></tr>'
@@ -1655,11 +1674,10 @@ with tab_help:
         '<table class="help-table">'
         '<thead><tr><th>設定項目</th><th>内容と効果</th></tr></thead>'
         '<tbody>'
-        '<tr><td><strong>標準バランス（初期設定）</strong></td><td>三連複の「1頭目の軸」を単勝30倍以内のAI上位馬から選び、「2頭目の軸と相手5頭」に期待値の高い中穴を絡める王道スタイルです。</td></tr>'
+        '<tr><td><strong>標準バランス（初期設定）</strong></td><td>3着内モデルと単勝モデルを組み合わせ、単勝25倍以内の実力軸から期待値の高い中穴を絡める王道スタイルです。</td></tr>'
         '<tr><td><strong>堅実重視（的中率優先）</strong></td><td>軸2頭・BOX候補ともにAI実力上位馬に限定し、的中率の重みを強めて現実的な決着を狙います。</td></tr>'
         '<tr><td><strong>穴狙い特化（高配当EV優先）</strong></td><td>的中率よりも期待値（EV）の大きさを優先して高配当を狙います。</td></tr>'
-        '<tr><td><strong>AI独自度（初期値 80%）</strong></td><td>キャリブレーション済みAI純粋勝率（80%）と実オッズから逆算した市場評価（20%）を合成し、海外馬やデータ欠損馬の極端なズレを防ぎます。</td></tr>'
-        '<tr><td><strong>軸の安全装置</strong></td><td>単勝30倍超の超大穴はAI1位でも「軸」にはせず「穴注目（相手・ヒモ）」に回し、単勝30倍以内のAI最上位馬を軸に据えます。</td></tr>'
+        '<tr><td><strong>AI独自度＆バックテスト自動最適化</strong></td><td>08_backtest_and_tune.py を実行すると、未知レースの実績照合結果から最適なAI独自度・3着内モデル比重・軸オッズ上限が自動適用されます。</td></tr>'
         '</tbody>'
         '</table>'
         '</div>'

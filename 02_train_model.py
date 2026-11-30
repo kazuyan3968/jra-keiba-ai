@@ -13,9 +13,7 @@ except Exception:
 
 CATEGORICAL_COLS = ["venue", "surface", "track_condition"]
 
-# 騎手特徴量を3つ（上限キャップ済）に厳選し、
-# 「レースのレベル（格×着順・メンバー平均格との差・昇降級差）」と「馬の実力」を主軸に据えた特徴量セット
-FEATURE_COLS = [
+HORSE_FEATURE_COLS = [
     "venue",
     "surface",
     "distance",
@@ -35,13 +33,8 @@ FEATURE_COLS = [
     "weight_diff",
     "abs_weight_diff",
     "weight_ratio",
-    # --- 騎手・厩舎（ブレーキ＆上限キャップ済み） ---
-    "jockey_place_rate",
-    "jockey_surface_win_rate",
-    "jockey_upgrade",
-    "trainer_win_rate",
-    "trainer_place_rate",
-    # --- 近走実績（NaN欠損保持） ---
+    "trainer_excess_win",
+    "trainer_excess_place",
     "past_runs_count",
     "prev1_rank",
     "prev2_rank",
@@ -52,7 +45,6 @@ FEATURE_COLS = [
     "rel_prev_rank",
     "prev1_time_diff",
     "rel_time_diff",
-    # --- レースレベル・格付け・メンバー比較 ---
     "prev1_grade",
     "prev2_grade",
     "prev3_grade",
@@ -67,20 +59,22 @@ FEATURE_COLS = [
     "rel_level_score",
 ]
 
-# 騎手・厩舎の上限キャップ（トップ騎手の一律暴走を抑え、馬自身の力を主役にする）
-JOCKEY_WIN_CAP = 0.14
-JOCKEY_PLACE_CAP = 0.36
-JOCKEY_UPGRADE_CAP = 0.03
-TRAINER_WIN_CAP = 0.14
-TRAINER_PLACE_CAP = 0.36
+JOCKEY_EXCESS_COLS = [
+    "jockey_excess_win",
+    "jockey_excess_place",
+    "jockey_surface_excess_win",
+    "jockey_excess_upgrade",
+]
+
+FEATURE_COLS = HORSE_FEATURE_COLS + JOCKEY_EXCESS_COLS
+
+EXCESS_RATE_CLIP = 0.045
+TRAINER_EXCESS_CLIP = 0.030
+FLAT_JOCKEY_LOGIT_CAP = 0.14
+HURDLE_JOCKEY_LOGIT_CAP = 0.22
 
 
 class PureLGBMBooster:
-    """
-    lightgbm パッケージが無い環境（Streamlit Cloud等）でも、
-    model_to_string() のテキストから LightGBM の二分木推論を再現する純粋 NumPy エンジン。
-    """
-
     def __init__(self, model_str: str):
         self.trees = []
         self.sigmoid = 1.0
@@ -226,43 +220,97 @@ class PureLGBMBooster:
         return 1.0 / (1.0 + np.exp(-self.sigmoid * raw_scores))
 
 
-class BoosterBinaryWrapper:
-    """
-    lightgbm.Booster テキストから predict_proba を提供するラッパー。
-    lightgbm が導入済みの環境ではネイティブ Booster を、未導入環境では PureLGBMBooster を自動選択する。
-    """
+def compute_bounded_jockey_logit_adj(
+    X_df: pd.DataFrame,
+    jockey_cfg: dict | None,
+    target_mode: str = "win",
+) -> np.ndarray:
+    n = len(X_df)
+    if not jockey_cfg or not isinstance(X_df, pd.DataFrame):
+        return np.zeros(n, dtype=float)
 
-    def __init__(self, booster_str: str):
+    weight = float(jockey_cfg.get("weight", 0.0))
+    if abs(weight) < 1e-9:
+        return np.zeros(n, dtype=float)
+
+    flat_cap = float(jockey_cfg.get("flat_cap", FLAT_JOCKEY_LOGIT_CAP))
+    hurdle_cap = float(jockey_cfg.get("hurdle_cap", HURDLE_JOCKEY_LOGIT_CAP))
+
+    j_ex_w = pd.to_numeric(X_df["jockey_excess_win"], errors="coerce").fillna(0.0).to_numpy(dtype=float) if "jockey_excess_win" in X_df.columns else np.zeros(n)
+    j_ex_p = pd.to_numeric(X_df["jockey_excess_place"], errors="coerce").fillna(0.0).to_numpy(dtype=float) if "jockey_excess_place" in X_df.columns else np.zeros(n)
+    j_ex_s = pd.to_numeric(X_df["jockey_surface_excess_win"], errors="coerce").fillna(0.0).to_numpy(dtype=float) if "jockey_surface_excess_win" in X_df.columns else j_ex_w
+    j_up = pd.to_numeric(X_df["jockey_excess_upgrade"], errors="coerce").fillna(0.0).to_numpy(dtype=float) if "jockey_excess_upgrade" in X_df.columns else np.zeros(n)
+    is_h = (pd.to_numeric(X_df["is_hurdle_race"], errors="coerce").fillna(0.0).to_numpy(dtype=float) > 0.5) if "is_hurdle_race" in X_df.columns else np.zeros(n, dtype=bool)
+
+    if target_mode == "place":
+        signal = 0.60 * j_ex_p + 0.25 * j_ex_w + 0.15 * j_up
+    else:
+        signal = 0.45 * j_ex_w + 0.35 * j_ex_s + 0.20 * j_up
+
+    raw_adj = weight * signal
+    caps = np.where(is_h, hurdle_cap, flat_cap)
+    return np.clip(raw_adj, -caps, caps)
+
+
+class BoosterBinaryWrapper:
+    def __init__(
+        self,
+        booster_str: str,
+        horse_feature_cols: list[str] | None = None,
+        jockey_cfg: dict | None = None,
+        target_mode: str = "win",
+    ):
         self.booster_str = str(booster_str)
+        self.horse_feature_cols = list(horse_feature_cols) if horse_feature_cols else None
+        self.jockey_cfg = dict(jockey_cfg) if jockey_cfg else None
+        self.target_mode = str(target_mode)
         if lgb is not None:
             self._booster = lgb.Booster(model_str=self.booster_str)
         else:
             self._booster = PureLGBMBooster(self.booster_str)
 
     def predict_proba(self, X) -> np.ndarray:
-        p1 = np.asarray(self._booster.predict(X), dtype=float).reshape(-1)
+        if isinstance(X, pd.DataFrame) and self.horse_feature_cols:
+            X_tree = X.reindex(columns=self.horse_feature_cols)
+        else:
+            X_tree = X
+
+        p1 = np.asarray(self._booster.predict(X_tree), dtype=float).reshape(-1)
+        p1 = np.clip(p1, 1e-6, 1.0 - 1e-6)
+
+        if isinstance(X, pd.DataFrame) and self.jockey_cfg:
+            j_adj = compute_bounded_jockey_logit_adj(X, self.jockey_cfg, target_mode=self.target_mode)
+            logits = np.log(p1 / (1.0 - p1)) + j_adj
+            p1 = 1.0 / (1.0 + np.exp(-np.clip(logits, -20.0, 20.0)))
+
         p1 = np.clip(p1, 1e-7, 1.0 - 1e-7)
         return np.column_stack([1.0 - p1, p1])
 
 
 def load_model_artifact(path: str = "models/keiba_lgbm.pkl") -> dict:
-    """
-    保存済みモデルを読み込み、booster_str 形式の場合は自動で BoosterBinaryWrapper を復元する。
-    """
     raw_obj = joblib.load(path)
     if not isinstance(raw_obj, dict):
         raise ValueError("モデルファイル形式が不正です。")
     art = dict(raw_obj)
+    horse_cols = art.get("horse_feature_cols")
     if "booster_str" in art and art["booster_str"]:
-        art["model"] = BoosterBinaryWrapper(art["booster_str"])
+        art["model"] = BoosterBinaryWrapper(
+            art["booster_str"],
+            horse_feature_cols=horse_cols,
+            jockey_cfg=art.get("win_jockey_cfg"),
+            target_mode="win",
+        )
+    if "place_booster_str" in art and art["place_booster_str"]:
+        art["place_model"] = BoosterBinaryWrapper(
+            art["place_booster_str"],
+            horse_feature_cols=horse_cols,
+            jockey_cfg=art.get("place_jockey_cfg"),
+            target_mode="place",
+        )
     return art
 
 
 def parse_race_grade_series(title_series: pd.Series, default_val: float = 1.0) -> np.ndarray:
-    """
-    レース名・クラス名文字列のシリーズからレース格（グレード数値）をベクトル算出する。
-    5.0=G1/J.G1, 4.0=G2/J.G2, 3.0=G3/J.G3, 2.0=L/OP, 1.5=3勝, 1.2=2勝, 1.0=1勝, 0.5=新馬/未勝利
-    """
     s = title_series.fillna("").astype(str).str.strip()
     out = np.full(len(s), float(default_val), dtype=float)
 
@@ -311,10 +359,6 @@ def _normalize_surface_series(s: pd.Series) -> pd.Series:
 
 
 def normalize_raw_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    historical_races.csv や出馬表DataFrameの列名の揺れ（rank / finish_rank / 着順 / target など）を
-    標準列名へ自動統一する。
-    """
     data = df.copy()
     alias_groups = {
         "finish_rank": ["finish_rank", "rank", "result_rank", "order_of_finish", "finish_order", "着順"],
@@ -362,47 +406,50 @@ def _clean_person_name(s: pd.Series) -> pd.Series:
     return cleaned
 
 
-def _compute_expanding_bayes_rate(
+def _compute_mkt_win_and_place(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    if "win_odds" in df.columns:
+        odds = pd.to_numeric(df["win_odds"], errors="coerce").fillna(25.0).clip(lower=1.05, upper=500.0).to_numpy(dtype=float)
+    else:
+        odds = np.full(len(df), 25.0, dtype=float)
+    raw_m = 1.0 / odds
+    tmp = pd.DataFrame({"rid": df["race_id"].astype(str).to_numpy(), "m": raw_m})
+    sum_m = tmp.groupby("rid")["m"].transform("sum").to_numpy(dtype=float)
+    mkt_win = np.clip(raw_m / np.maximum(sum_m, 1e-9), 1e-5, 0.92)
+
+    raw_pl = 1.0 - np.power(1.0 - mkt_win, 2.7)
+    tmp["pl"] = raw_pl
+    cnt = tmp.groupby("rid")["pl"].transform("count").to_numpy(dtype=float)
+    sum_pl = tmp.groupby("rid")["pl"].transform("sum").to_numpy(dtype=float)
+    target_pl = np.minimum(3.0, cnt)
+    mkt_place = np.clip(raw_pl * (target_pl / np.maximum(sum_pl, 1e-9)), 1e-4, 0.96)
+    return mkt_win, mkt_place
+
+
+def _compute_expanding_bayes_excess(
     df: pd.DataFrame,
     group_cols: list[str],
-    target_col: str,
-    prior_mean: float,
+    excess_col: str,
     prior_weight: float,
-    upper_cap: float | None = None,
+    clip_abs: float,
 ) -> np.ndarray:
-    """
-    時系列リークを完全に防ぐため、開催日(date)単位で「前日までの累積実績」のみから
-    ベイズ平滑化勝率／複勝率を算出し、上限キャップで過剰評価を抑える。
-    """
     day_grp = (
         df.groupby(["date"] + group_cols, as_index=False)
-        .agg(_cnt=(target_col, "count"), _sum=(target_col, "sum"))
+        .agg(_cnt=(excess_col, "count"), _sum=(excess_col, "sum"))
         .sort_values("date")
     )
     day_grp["_cum_cnt"] = day_grp.groupby(group_cols)["_cnt"].cumsum() - day_grp["_cnt"]
     day_grp["_cum_sum"] = day_grp.groupby(group_cols)["_sum"].cumsum() - day_grp["_sum"]
-    day_grp["_rate"] = (day_grp["_cum_sum"] + prior_weight * prior_mean) / (day_grp["_cum_cnt"] + prior_weight)
+    day_grp["_val"] = day_grp["_cum_sum"] / (day_grp["_cum_cnt"] + float(prior_weight))
     merged = df[["date"] + group_cols].merge(
-        day_grp[["date"] + group_cols + ["_rate"]],
+        day_grp[["date"] + group_cols + ["_val"]],
         on=["date"] + group_cols,
         how="left",
     )
-    arr = merged["_rate"].fillna(prior_mean).to_numpy(dtype=float)
-    if upper_cap is not None:
-        arr = np.minimum(arr, float(upper_cap))
-    return arr
+    arr = merged["_val"].fillna(0.0).to_numpy(dtype=float)
+    return np.clip(arr, -float(clip_abs), float(clip_abs))
 
 
 def _compute_run_level_score(rank_arr: np.ndarray, grade_arr: np.ndarray) -> np.ndarray:
-    """
-    「どのレベルのレースで何着だったか」を1つのスコアに統合する。
-    例:
-      ・G1(5.0)で3着  -> 5.0 * (10 / (3 + 2)) = 10.0
-      ・G1(5.0)で5着  -> 5.0 * (10 / (5 + 2)) =  7.14
-      ・G3(3.0)で1着  -> 3.0 * (10 / (1 + 2)) = 10.0
-      ・1勝(1.0)で1着 -> 1.0 * (10 / (1 + 2)) =  3.33
-    ※ 欠損（NaN）はそのままNaNを保持する。
-    """
     r = np.asarray(rank_arr, dtype=float)
     g = np.asarray(grade_arr, dtype=float)
     valid = (~np.isnan(r)) & (~np.isnan(g))
@@ -414,42 +461,36 @@ def _compute_run_level_score(rank_arr: np.ndarray, grade_arr: np.ndarray) -> np.
 
 
 def build_entity_stats_artifact(train_df: pd.DataFrame) -> dict:
-    """
-    学習完了時点の過去データ全体から、推論時に参照する騎手・厩舎・コース相性（芝・ダート・障害）の
-    ベイズ平滑化＋上限キャップ済み実績辞書を構築する。
-    """
-    df = normalize_raw_columns(train_df)
+    df = normalize_raw_columns(train_df).reset_index(drop=True)
+    if "race_id" not in df.columns:
+        df["race_id"] = "SINGLE_RACE"
+    df["race_id"] = df["race_id"].astype(str)
     df["jockey_clean"] = _clean_person_name(df["jockey_id"])
     df["trainer_clean"] = _clean_person_name(df["trainer_id"])
     df["surface_clean"] = _normalize_surface_series(df["surface"]).replace("UNKNOWN", "芝")
     if "race_title" in df.columns:
         df.loc[df["race_title"].fillna("").astype(str).str.contains("障害", regex=False), "surface_clean"] = "障害"
 
-    df["venue_clean"] = df["venue"].fillna("東京").astype(str).str.strip()
     df["is_win"] = (pd.to_numeric(df["finish_rank"], errors="coerce") == 1).astype(float)
     df["is_place"] = (pd.to_numeric(df["finish_rank"], errors="coerce") <= 3).astype(float)
 
-    base_win = float(df["is_win"].mean()) if len(df) > 0 else 0.075
-    base_place = float(df["is_place"].mean()) if len(df) > 0 else 0.225
+    mkt_win, mkt_place = _compute_mkt_win_and_place(df)
+    df["excess_win"] = df["is_win"].to_numpy(dtype=float) - mkt_win
+    df["excess_place"] = df["is_place"].to_numpy(dtype=float) - mkt_place
 
-    def _agg_map(cols: list[str], target: str, prior_m: float, prior_w: float, upper_cap: float | None = None) -> dict:
-        g = df.groupby(cols).agg(cnt=(target, "count"), s=(target, "sum"))
-        rates = (g["s"] + prior_w * prior_m) / (g["cnt"] + prior_w)
-        if upper_cap is not None:
-            rates = rates.clip(upper=float(upper_cap))
+    def _agg_excess(cols: list[str], col_name: str, prior_w: float, clip_abs: float) -> dict:
+        g = df.groupby(cols).agg(cnt=(col_name, "count"), s=(col_name, "sum"))
+        vals = (g["s"] / (g["cnt"] + float(prior_w))).clip(lower=-clip_abs, upper=clip_abs)
         if len(cols) == 1:
-            return {str(k): round(float(v), 5) for k, v in rates.items()}
-        return {"|".join(str(x) for x in k): round(float(v), 5) for k, v in rates.items()}
+            return {str(k): round(float(v), 5) for k, v in vals.items()}
+        return {"|".join(str(x) for x in k): round(float(v), 5) for k, v in vals.items()}
 
     return {
-        "base_win": round(float(base_win), 5),
-        "base_place": round(float(base_place), 5),
-        "jockey_win": _agg_map(["jockey_clean"], "is_win", base_win, 60.0, JOCKEY_WIN_CAP),
-        "jockey_place": _agg_map(["jockey_clean"], "is_place", base_place, 60.0, JOCKEY_PLACE_CAP),
-        "jockey_surface_win": _agg_map(["jockey_clean", "surface_clean"], "is_win", base_win, 45.0, JOCKEY_WIN_CAP),
-        "jockey_venue_win": _agg_map(["jockey_clean", "venue_clean"], "is_win", base_win, 45.0, JOCKEY_WIN_CAP),
-        "trainer_win": _agg_map(["trainer_clean"], "is_win", base_win, 50.0, TRAINER_WIN_CAP),
-        "trainer_place": _agg_map(["trainer_clean"], "is_place", base_place, 50.0, TRAINER_PLACE_CAP),
+        "jockey_excess_win": _agg_excess(["jockey_clean"], "excess_win", 80.0, EXCESS_RATE_CLIP),
+        "jockey_excess_place": _agg_excess(["jockey_clean"], "excess_place", 80.0, EXCESS_RATE_CLIP),
+        "jockey_surface_excess_win": _agg_excess(["jockey_clean", "surface_clean"], "excess_win", 50.0, EXCESS_RATE_CLIP),
+        "trainer_excess_win": _agg_excess(["trainer_clean"], "excess_win", 80.0, TRAINER_EXCESS_CLIP),
+        "trainer_excess_place": _agg_excess(["trainer_clean"], "excess_place", 80.0, TRAINER_EXCESS_CLIP),
     }
 
 
@@ -458,13 +499,7 @@ def create_features(
     category_maps: dict | None = None,
     is_training: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
-    """
-    出馬表・過去走データからLightGBM用の特徴量DataFrameとメタ辞書を生成する。
-    ・過去走が取得できない場合（海外馬・初出走等）は仮値7着を入れず np.nan のまま保持する。
-    ・騎手特徴量は3項目へ整理＋強めのベイズ平滑化＆上限キャップ（勝率14%・複勝率36%・乗り替わり±3%）でブレーキをかける。
-    ・レースのレベル評価（格×着順スコア、今回メンバー平均格との差、昇降級差）を主軸特徴量として組み込む。
-    """
-    data = normalize_raw_columns(df)
+    data = normalize_raw_columns(df).reset_index(drop=True)
     if "race_id" not in data.columns:
         data["race_id"] = "SINGLE_RACE"
     data["race_id"] = data["race_id"].astype(str)
@@ -496,7 +531,6 @@ def create_features(
         data[col] = data[col].fillna("UNKNOWN").astype(str).str.strip()
         data.loc[data[col] == "", col] = "UNKNOWN"
 
-    # トラック種別（芝 / ダート / 障害）の正規化
     data["surface"] = _normalize_surface_series(data["surface"])
     if "race_title" in data.columns:
         is_title_hurdle = data["race_title"].fillna("").astype(str).str.contains("障害", regex=False)
@@ -515,11 +549,9 @@ def create_features(
     else:
         data["current_grade"] = 1.0
 
-    # 障害レース判定
     is_hurdle = (data["surface"] == "障害").to_numpy(dtype=bool)
     data["is_hurdle_race"] = is_hurdle.astype(float)
 
-    # 学習時（historical_races.csv）の過去グレード・過去着順・過去障害経験数の復元
     if is_training and "horse_name" in data.columns:
         tmp_h = data[["date", "race_id", "horse_name", "current_grade", "surface"]].copy()
         tmp_h["_h_norm"] = tmp_h["horse_name"].fillna("").astype(str).str.replace(r"\s+", "", regex=True)
@@ -623,7 +655,6 @@ def create_features(
     race_avg_tdiff = data.groupby("race_id")["prev1_time_diff"].transform("mean")
     data["rel_time_diff"] = data["prev1_time_diff"] - race_avg_tdiff
 
-    # レースレベル比較（昇降級差・最高経験格との差・今回メンバー平均レベルとの相対差）
     data["grade_diff"] = data["current_grade"] - data["prev1_grade"]
     data["max_grade_gap"] = data["max_prev_grade"] - data["current_grade"]
 
@@ -634,12 +665,12 @@ def create_features(
     race_avg_lscore = data.groupby("race_id")["avg_level_score"].transform("mean")
     data["rel_level_score"] = data["avg_level_score"] - race_avg_lscore
 
-    # 騎手・厩舎特徴量（強めのベイズ平滑化＋上限キャップで過剰評価を抑制）
     if is_training and "finish_rank" in data.columns:
-        data["_is_win"] = (pd.to_numeric(data["finish_rank"], errors="coerce") == 1).astype(float)
-        data["_is_place"] = (pd.to_numeric(data["finish_rank"], errors="coerce") <= 3).astype(float)
-        base_win = float(data["_is_win"].mean()) if len(data) > 0 else 0.075
-        base_place = float(data["_is_place"].mean()) if len(data) > 0 else 0.225
+        is_w = (pd.to_numeric(data["finish_rank"], errors="coerce") == 1).astype(float).to_numpy()
+        is_p = (pd.to_numeric(data["finish_rank"], errors="coerce") <= 3).astype(float).to_numpy()
+        mkt_w, mkt_p = _compute_mkt_win_and_place(data)
+        data["_ex_w"] = is_w - mkt_w
+        data["_ex_p"] = is_p - mkt_p
 
         if "horse_name" in data.columns:
             tmp_h = data[["date", "race_id", "horse_name", "jockey_clean"]].copy()
@@ -649,85 +680,68 @@ def create_features(
             shifted_j = shifted_j.where(tmp_h["_h_norm"] != "", "UNKNOWN")
             data.loc[tmp_h.index, "prev1_jockey_clean"] = shifted_j
 
-        data["jockey_win_rate"] = _compute_expanding_bayes_rate(
-            data, ["jockey_clean"], "_is_win", base_win, 60.0, upper_cap=JOCKEY_WIN_CAP
-        )
-        data["jockey_place_rate"] = _compute_expanding_bayes_rate(
-            data, ["jockey_clean"], "_is_place", base_place, 60.0, upper_cap=JOCKEY_PLACE_CAP
-        )
-        data["jockey_surface_win_rate"] = _compute_expanding_bayes_rate(
-            data, ["jockey_clean", "surface"], "_is_win", base_win, 45.0, upper_cap=JOCKEY_WIN_CAP
-        )
-        data["trainer_win_rate"] = _compute_expanding_bayes_rate(
-            data, ["trainer_clean"], "_is_win", base_win, 50.0, upper_cap=TRAINER_WIN_CAP
-        )
-        data["trainer_place_rate"] = _compute_expanding_bayes_rate(
-            data, ["trainer_clean"], "_is_place", base_place, 50.0, upper_cap=TRAINER_PLACE_CAP
-        )
+        data["jockey_excess_win"] = _compute_expanding_bayes_excess(data, ["jockey_clean"], "_ex_w", 80.0, EXCESS_RATE_CLIP)
+        data["jockey_excess_place"] = _compute_expanding_bayes_excess(data, ["jockey_clean"], "_ex_p", 80.0, EXCESS_RATE_CLIP)
+        data["jockey_surface_excess_win"] = _compute_expanding_bayes_excess(data, ["jockey_clean", "surface"], "_ex_w", 50.0, EXCESS_RATE_CLIP)
+        data["trainer_excess_win"] = _compute_expanding_bayes_excess(data, ["trainer_clean"], "_ex_w", 80.0, TRAINER_EXCESS_CLIP)
+        data["trainer_excess_place"] = _compute_expanding_bayes_excess(data, ["trainer_clean"], "_ex_p", 80.0, TRAINER_EXCESS_CLIP)
 
-        j_day_rates = (
-            data.groupby(["date", "jockey_clean"], as_index=False)["jockey_win_rate"]
+        j_day = (
+            data.groupby(["date", "jockey_clean"], as_index=False)["jockey_excess_win"]
             .first()
-            .rename(columns={"jockey_clean": "prev1_jockey_clean", "jockey_win_rate": "_prev_j_rate"})
+            .rename(columns={"jockey_clean": "prev1_jockey_clean", "jockey_excess_win": "_prev_j_ex"})
         )
-        data = data.merge(j_day_rates, on=["date", "prev1_jockey_clean"], how="left")
-        prev_rate_arr = np.where(
+        data = data.merge(j_day, on=["date", "prev1_jockey_clean"], how="left")
+        prev_ex_arr = np.where(
             data["prev1_jockey_clean"] == "UNKNOWN",
-            data["jockey_win_rate"],
-            data["_prev_j_rate"].fillna(base_win),
+            data["jockey_excess_win"],
+            data["_prev_j_ex"].fillna(0.0),
         )
-        data["jockey_upgrade"] = np.clip(
-            data["jockey_win_rate"] - prev_rate_arr,
-            -JOCKEY_UPGRADE_CAP,
-            JOCKEY_UPGRADE_CAP,
-        )
+        data["jockey_excess_upgrade"] = np.clip(data["jockey_excess_win"] - prev_ex_arr, -0.03, 0.03)
 
-        data = data.drop(columns=["_is_win", "_is_place", "_prev_j_rate"], errors="ignore")
+        data = data.drop(columns=["_ex_w", "_ex_p", "_prev_j_ex"], errors="ignore")
         stats_dict = build_entity_stats_artifact(data)
     else:
         stats_dict = (category_maps or {}).get("stats") or {}
-        base_win = float(stats_dict.get("base_win", 0.075))
-        base_place = float(stats_dict.get("base_place", 0.225))
-        jw_map = stats_dict.get("jockey_win", {})
-        jp_map = stats_dict.get("jockey_place", {})
-        js_map = stats_dict.get("jockey_surface_win", {})
-        tw_map = stats_dict.get("trainer_win", {})
-        tp_map = stats_dict.get("trainer_place", {})
+        jew_map = stats_dict.get("jockey_excess_win", {})
+        jep_map = stats_dict.get("jockey_excess_place", {})
+        jsew_map = stats_dict.get("jockey_surface_excess_win", {})
+        tew_map = stats_dict.get("trainer_excess_win", {})
+        tep_map = stats_dict.get("trainer_excess_place", {})
 
-        data["jockey_win_rate"] = np.minimum(
-            data["jockey_clean"].map(jw_map).fillna(base_win).astype(float),
-            JOCKEY_WIN_CAP,
+        data["jockey_excess_win"] = np.clip(
+            data["jockey_clean"].map(jew_map).fillna(0.0).astype(float),
+            -EXCESS_RATE_CLIP,
+            EXCESS_RATE_CLIP,
         )
-        data["jockey_place_rate"] = np.minimum(
-            data["jockey_clean"].map(jp_map).fillna(base_place).astype(float),
-            JOCKEY_PLACE_CAP,
+        data["jockey_excess_place"] = np.clip(
+            data["jockey_clean"].map(jep_map).fillna(0.0).astype(float),
+            -EXCESS_RATE_CLIP,
+            EXCESS_RATE_CLIP,
         )
-
         js_keys = data["jockey_clean"] + "|" + data["surface"]
-        data["jockey_surface_win_rate"] = np.minimum(
-            js_keys.map(js_map).fillna(data["jockey_win_rate"]).astype(float),
-            JOCKEY_WIN_CAP,
+        data["jockey_surface_excess_win"] = np.clip(
+            js_keys.map(jsew_map).fillna(data["jockey_excess_win"]).astype(float),
+            -EXCESS_RATE_CLIP,
+            EXCESS_RATE_CLIP,
         )
-
-        data["trainer_win_rate"] = np.minimum(
-            data["trainer_clean"].map(tw_map).fillna(base_win).astype(float),
-            TRAINER_WIN_CAP,
+        data["trainer_excess_win"] = np.clip(
+            data["trainer_clean"].map(tew_map).fillna(0.0).astype(float),
+            -TRAINER_EXCESS_CLIP,
+            TRAINER_EXCESS_CLIP,
         )
-        data["trainer_place_rate"] = np.minimum(
-            data["trainer_clean"].map(tp_map).fillna(base_place).astype(float),
-            TRAINER_PLACE_CAP,
+        data["trainer_excess_place"] = np.clip(
+            data["trainer_clean"].map(tep_map).fillna(0.0).astype(float),
+            -TRAINER_EXCESS_CLIP,
+            TRAINER_EXCESS_CLIP,
         )
-
-        prev_rates = np.minimum(
-            data["prev1_jockey_clean"].map(jw_map).fillna(base_win).astype(float),
-            JOCKEY_WIN_CAP,
+        prev_ex = np.clip(
+            data["prev1_jockey_clean"].map(jew_map).fillna(0.0).astype(float),
+            -EXCESS_RATE_CLIP,
+            EXCESS_RATE_CLIP,
         )
-        prev_rates = np.where(data["prev1_jockey_clean"] == "UNKNOWN", data["jockey_win_rate"], prev_rates)
-        data["jockey_upgrade"] = np.clip(
-            data["jockey_win_rate"] - prev_rates,
-            -JOCKEY_UPGRADE_CAP,
-            JOCKEY_UPGRADE_CAP,
-        )
+        prev_ex = np.where(data["prev1_jockey_clean"] == "UNKNOWN", data["jockey_excess_win"], prev_ex)
+        data["jockey_excess_upgrade"] = np.clip(data["jockey_excess_win"] - prev_ex, -0.03, 0.03)
 
     if category_maps is None:
         new_maps = {"stats": stats_dict}
@@ -752,18 +766,14 @@ def create_features(
 def calibrate_race_probabilities(
     raw_probs: np.ndarray,
     race_ids: np.ndarray | pd.Series,
-    temperature: float = 0.68,
-    tail_alpha: float = 1.22,
+    temperature: float = 0.85,
+    tail_alpha: float = 1.25,
 ) -> np.ndarray:
-    """
-    LightGBMの生出力確率に対して、レース単位でロジット温度スケーリングと
-    低確率テール減衰（大穴の勝率インフレ抑制）を適用し、レース内合計1.0に正規化する。
-    """
     p_clip = np.clip(np.asarray(raw_probs, dtype=float), 1e-6, 1.0 - 1e-6)
     logits = np.log(p_clip / (1.0 - p_clip))
 
     adj_logits = np.where(logits < -2.0, -2.0 + (logits + 2.0) * float(tail_alpha), logits)
-    scaled = adj_logits / max(float(temperature), 0.10)
+    scaled = adj_logits / max(float(temperature), 0.15)
 
     rids = np.asarray(race_ids).astype(str)
     if len(np.unique(rids)) == 1:
@@ -779,19 +789,93 @@ def calibrate_race_probabilities(
     return exp_s / np.maximum(sum_e, 1e-12)
 
 
+def calibrate_place_probabilities(
+    raw_probs: np.ndarray,
+    race_ids: np.ndarray | pd.Series,
+    temperature: float = 1.0,
+) -> np.ndarray:
+    p_clip = np.clip(np.asarray(raw_probs, dtype=float), 1e-6, 1.0 - 1e-6)
+    z = np.log(p_clip / (1.0 - p_clip)) / max(float(temperature), 0.15)
+    rids = np.asarray(race_ids).astype(str)
+
+    if len(np.unique(rids)) == 1:
+        n = len(z)
+        target = min(3.0, float(n))
+        if n <= 3:
+            return np.full(n, 0.999, dtype=float)
+        lo, hi = -12.0, 12.0
+        for _ in range(26):
+            mid = 0.5 * (lo + hi)
+            s = float(np.sum(1.0 / (1.0 + np.exp(-np.clip(z + mid, -25.0, 25.0)))))
+            if s < target:
+                lo = mid
+            else:
+                hi = mid
+        return 1.0 / (1.0 + np.exp(-np.clip(z + 0.5 * (lo + hi), -25.0, 25.0)))
+
+    df_tmp = pd.DataFrame({"rid": rids})
+    cnt = df_tmp.groupby("rid")["rid"].transform("count").to_numpy(dtype=float)
+    target = np.minimum(3.0, cnt)
+    lo = np.full(len(z), -12.0, dtype=float)
+    hi = np.full(len(z), 12.0, dtype=float)
+    for _ in range(22):
+        mid = 0.5 * (lo + hi)
+        probs = 1.0 / (1.0 + np.exp(-np.clip(z + mid, -25.0, 25.0)))
+        df_tmp["p"] = probs
+        s_race = df_tmp.groupby("rid")["p"].transform("sum").to_numpy(dtype=float)
+        lo = np.where(s_race < target, mid, lo)
+        hi = np.where(s_race >= target, mid, hi)
+    final_shift = 0.5 * (lo + hi)
+    out = 1.0 / (1.0 + np.exp(-np.clip(z + final_shift, -25.0, 25.0)))
+    return np.where(cnt <= 3.0, 0.999, out)
+
+
+def fit_jockey_logit_weight(
+    tree_raw_probs: np.ndarray,
+    X_val_df: pd.DataFrame,
+    y_val: np.ndarray,
+    target_mode: str = "win",
+) -> dict:
+    rids = X_val_df["race_id"].astype(str).to_numpy()
+    unique_rids = pd.unique(rids)
+    fit_set = set(unique_rids[: max(1, len(unique_rids) // 2)])
+    mask = np.isin(rids, list(fit_set))
+
+    p_base = np.clip(tree_raw_probs[mask], 1e-6, 1.0 - 1e-6)
+    base_logit = np.log(p_base / (1.0 - p_base))
+    sub_df = X_val_df.iloc[np.where(mask)[0]]
+    yt = y_val[mask]
+
+    best_w = 0.0
+    best_loss = 1e9
+    for w in np.linspace(0.0, 4.5, 19):
+        cfg = {
+            "weight": float(w),
+            "flat_cap": FLAT_JOCKEY_LOGIT_CAP,
+            "hurdle_cap": HURDLE_JOCKEY_LOGIT_CAP,
+        }
+        adj = compute_bounded_jockey_logit_adj(sub_df, cfg, target_mode=target_mode)
+        p_adj = np.clip(1.0 / (1.0 + np.exp(-np.clip(base_logit + adj, -20.0, 20.0))), 1e-7, 1.0 - 1e-7)
+        loss = float(-np.mean(yt * np.log(p_adj) + (1.0 - yt) * np.log(1.0 - p_adj)))
+        if loss < best_loss:
+            best_loss = loss
+            best_w = float(w)
+
+    return {
+        "weight": round(float(best_w), 4),
+        "flat_cap": float(FLAT_JOCKEY_LOGIT_CAP),
+        "hurdle_cap": float(HURDLE_JOCKEY_LOGIT_CAP),
+    }
+
+
 def fit_race_calibration(
     raw_probs: np.ndarray,
     y_true: np.ndarray,
     race_ids: np.ndarray | pd.Series,
 ) -> dict:
-    """
-    時系列検証データの前半を用いてレース内LogLossを最小化する
-    (temperature, tail_alpha) を学習する。
-    """
     rids = np.asarray(race_ids).astype(str)
     unique_rids = pd.unique(rids)
-    split_n = max(1, len(unique_rids) // 2)
-    fit_set = set(unique_rids[:split_n])
+    fit_set = set(unique_rids[: max(1, len(unique_rids) // 2)])
     mask = np.isin(rids, list(fit_set))
 
     rp_fit = np.asarray(raw_probs, dtype=float)[mask]
@@ -799,11 +883,11 @@ def fit_race_calibration(
     rid_fit = rids[mask]
 
     best_loss = 1e9
-    best_t = 0.68
-    best_a = 1.22
+    best_t = 0.85
+    best_a = 1.25
 
-    for t in np.linspace(0.35, 1.15, 17):
-        for a in (1.00, 1.15, 1.30, 1.50):
+    for t in np.linspace(0.45, 1.35, 19):
+        for a in (1.00, 1.15, 1.30, 1.45):
             cal = calibrate_race_probabilities(rp_fit, rid_fit, temperature=float(t), tail_alpha=float(a))
             cal_c = np.clip(cal, 1e-7, 1.0 - 1e-7)
             loss = float(-np.mean(yt_fit * np.log(cal_c) + (1.0 - yt_fit) * np.log(1.0 - cal_c)))
@@ -812,7 +896,7 @@ def fit_race_calibration(
                 best_t = float(t)
                 best_a = float(a)
 
-    for t in np.linspace(max(0.25, best_t - 0.08), min(1.30, best_t + 0.08), 17):
+    for t in np.linspace(max(0.30, best_t - 0.08), min(1.50, best_t + 0.08), 17):
         for a in np.linspace(max(1.00, best_a - 0.12), min(1.80, best_a + 0.12), 7):
             cal = calibrate_race_probabilities(rp_fit, rid_fit, temperature=float(t), tail_alpha=float(a))
             cal_c = np.clip(cal, 1e-7, 1.0 - 1e-7)
@@ -825,24 +909,73 @@ def fit_race_calibration(
     return {"temperature": round(float(best_t), 4), "tail_alpha": round(float(best_a), 4)}
 
 
+def fit_place_calibration(
+    raw_probs: np.ndarray,
+    y_true: np.ndarray,
+    race_ids: np.ndarray | pd.Series,
+) -> dict:
+    rids = np.asarray(race_ids).astype(str)
+    unique_rids = pd.unique(rids)
+    fit_set = set(unique_rids[: max(1, len(unique_rids) // 2)])
+    mask = np.isin(rids, list(fit_set))
+
+    rp_fit = np.asarray(raw_probs, dtype=float)[mask]
+    yt_fit = np.asarray(y_true, dtype=float)[mask]
+    rid_fit = rids[mask]
+
+    best_loss = 1e9
+    best_t = 1.0
+    for t in np.linspace(0.60, 1.60, 21):
+        cal = calibrate_place_probabilities(rp_fit, rid_fit, temperature=float(t))
+        cal_c = np.clip(cal, 1e-7, 1.0 - 1e-7)
+        loss = float(-np.mean(yt_fit * np.log(cal_c) + (1.0 - yt_fit) * np.log(1.0 - cal_c)))
+        if loss < best_loss:
+            best_loss = loss
+            best_t = float(t)
+
+    return {"temperature": round(float(best_t), 4)}
+
+
 def predict_calibrated_win_probs(race_df: pd.DataFrame, artifact: dict) -> np.ndarray:
-    """
-    推論用共通関数：出馬表DataFrameとモデルartifactからキャリブレーション済みの
-    純粋AI単勝予測確率（合計1.0）を算出して返す。
-    """
     model = artifact["model"]
-    f_cols = artifact["feature_cols"]
+    f_cols = list(artifact["feature_cols"])
     cat_maps = artifact["category_maps"]
-    cal_cfg = artifact.get("calibration") or {"temperature": 0.68, "tail_alpha": 1.22}
+    cal_cfg = artifact.get("calibration") or {"temperature": 0.85, "tail_alpha": 1.25}
 
     feat_df, _ = create_features(race_df, category_maps=cat_maps, is_training=False)
+    for col in f_cols:
+        if col not in feat_df.columns:
+            feat_df[col] = np.nan
+
     raw_probs = model.predict_proba(feat_df[f_cols])[:, 1]
     rids = race_df["race_id"].astype(str) if "race_id" in race_df.columns else np.repeat("SINGLE_RACE", len(race_df))
     return calibrate_race_probabilities(
         raw_probs=raw_probs,
         race_ids=rids,
-        temperature=float(cal_cfg.get("temperature", 0.68)),
-        tail_alpha=float(cal_cfg.get("tail_alpha", 1.22)),
+        temperature=float(cal_cfg.get("temperature", 0.85)),
+        tail_alpha=float(cal_cfg.get("tail_alpha", 1.25)),
+    )
+
+
+def predict_calibrated_place_probs(race_df: pd.DataFrame, artifact: dict) -> np.ndarray | None:
+    place_model = artifact.get("place_model")
+    if place_model is None:
+        return None
+    f_cols = list(artifact["feature_cols"])
+    cat_maps = artifact["category_maps"]
+    pl_cfg = artifact.get("place_calibration") or {"temperature": 1.0}
+
+    feat_df, _ = create_features(race_df, category_maps=cat_maps, is_training=False)
+    for col in f_cols:
+        if col not in feat_df.columns:
+            feat_df[col] = np.nan
+
+    raw_probs = place_model.predict_proba(feat_df[f_cols])[:, 1]
+    rids = race_df["race_id"].astype(str) if "race_id" in race_df.columns else np.repeat("SINGLE_RACE", len(race_df))
+    return calibrate_place_probabilities(
+        raw_probs=raw_probs,
+        race_ids=rids,
+        temperature=float(pl_cfg.get("temperature", 1.0)),
     )
 
 
@@ -867,7 +1000,8 @@ def main():
     n_total_races = int(df["race_id"].nunique())
     print(f"読み込み完了: {n_total_races:,} レース / {len(df):,} 行")
 
-    df["target"] = (df["finish_rank"] == 1).astype(int)
+    df["target_win"] = (df["finish_rank"] == 1).astype(int)
+    df["target_place"] = (df["finish_rank"] <= 3).astype(int)
 
     full_feat, _ = create_features(df, category_maps=None, is_training=True)
 
@@ -879,10 +1013,12 @@ def main():
     train_mask = full_feat["race_id"].isin(train_races)
     val_mask = full_feat["race_id"].isin(val_races)
 
-    X_train = full_feat[train_mask].copy()
-    X_val = full_feat[val_mask].copy()
-    y_train = X_train["target"].to_numpy()
-    y_val = X_val["target"].to_numpy()
+    X_train = full_feat[train_mask].copy().reset_index(drop=True)
+    X_val = full_feat[val_mask].copy().reset_index(drop=True)
+    y_train_win = X_train["target_win"].to_numpy()
+    y_val_win = X_val["target_win"].to_numpy()
+    y_train_place = X_train["target_place"].to_numpy()
+    y_val_place = X_val["target_place"].to_numpy()
 
     cat_maps = {"stats": build_entity_stats_artifact(df)}
     for col in CATEGORICAL_COLS:
@@ -893,14 +1029,13 @@ def main():
     cat_maps["jockey_id"] = sorted(str(x) for x in set(full_feat["jockey_clean"].unique().tolist()))
     cat_maps["trainer_id"] = sorted(str(x) for x in set(full_feat["trainer_clean"].unique().tolist()))
 
-    print("AIモデルを学習中（騎手ブレーキ＋レースレベル評価＋初障害＋NaN欠損保持）...")
-    model = lgb.LGBMClassifier(
+    lgbm_params = dict(
         objective="binary",
         n_estimators=1200,
         learning_rate=0.03,
         num_leaves=31,
         max_depth=6,
-        min_child_samples=45,
+        min_child_samples=50,
         subsample_for_bin=50000,
         subsample=0.8,
         subsample_freq=1,
@@ -912,52 +1047,84 @@ def main():
         verbose=-1,
     )
 
-    model.fit(
-        X_train[FEATURE_COLS],
-        y_train,
-        eval_set=[(X_val[FEATURE_COLS], y_val)],
+    print("【1/2】単勝モデルを学習中（騎手バイアス完全排除・馬実力＆レースレベル特化）...")
+    win_model = lgb.LGBMClassifier(**lgbm_params)
+    win_model.fit(
+        X_train[HORSE_FEATURE_COLS],
+        y_train_win,
+        eval_set=[(X_val[HORSE_FEATURE_COLS], y_val_win)],
         callbacks=[lgb.early_stopping(stopping_rounds=60, verbose=False)],
     )
+    win_tree_val = win_model.predict_proba(X_val[HORSE_FEATURE_COLS])[:, 1]
+    win_jockey_cfg = fit_jockey_logit_weight(win_tree_val, X_val, y_val_win, target_mode="win")
+    win_adj = compute_bounded_jockey_logit_adj(X_val, win_jockey_cfg, target_mode="win")
+    win_p_clip = np.clip(win_tree_val, 1e-6, 1.0 - 1e-6)
+    win_raw_val = 1.0 / (1.0 + np.exp(-np.clip(np.log(win_p_clip / (1.0 - win_p_clip)) + win_adj, -20.0, 20.0)))
 
-    raw_val_probs = model.predict_proba(X_val[FEATURE_COLS])[:, 1]
-    auc = roc_auc_score(y_val, raw_val_probs)
+    win_auc = roc_auc_score(y_val_win, win_raw_val)
+    win_cal = fit_race_calibration(win_raw_val, y_val_win, X_val["race_id"].to_numpy())
 
-    cal_params = fit_race_calibration(raw_val_probs, y_val, X_val["race_id"].to_numpy())
-    X_val["raw_p"] = raw_val_probs
-    X_val["naive_p"] = X_val["raw_p"] / X_val.groupby("race_id")["raw_p"].transform("sum")
-    X_val["cal_p"] = calibrate_race_probabilities(
-        raw_val_probs,
-        X_val["race_id"].to_numpy(),
-        temperature=cal_params["temperature"],
-        tail_alpha=cal_params["tail_alpha"],
+    print("【2/2】3着内モデルを学習中（3連複・ワイド・軸選定の精度強化）...")
+    place_model = lgb.LGBMClassifier(**lgbm_params)
+    place_model.fit(
+        X_train[HORSE_FEATURE_COLS],
+        y_train_place,
+        eval_set=[(X_val[HORSE_FEATURE_COLS], y_val_place)],
+        callbacks=[lgb.early_stopping(stopping_rounds=60, verbose=False)],
     )
+    place_tree_val = place_model.predict_proba(X_val[HORSE_FEATURE_COLS])[:, 1]
+    place_jockey_cfg = fit_jockey_logit_weight(place_tree_val, X_val, y_val_place, target_mode="place")
+    place_adj = compute_bounded_jockey_logit_adj(X_val, place_jockey_cfg, target_mode="place")
+    pl_p_clip = np.clip(place_tree_val, 1e-6, 1.0 - 1e-6)
+    place_raw_val = 1.0 / (1.0 + np.exp(-np.clip(np.log(pl_p_clip / (1.0 - pl_p_clip)) + place_adj, -20.0, 20.0)))
+
+    place_auc = roc_auc_score(y_val_place, place_raw_val)
+    place_cal = fit_place_calibration(place_raw_val, y_val_place, X_val["race_id"].to_numpy())
 
     val_unique = pd.unique(X_val["race_id"])
     eval_rids = set(val_unique[len(val_unique) // 2 :])
-    eval_df = X_val[X_val["race_id"].isin(eval_rids)].copy()
+    eval_mask = X_val["race_id"].isin(eval_rids).to_numpy()
 
-    ll_naive = log_loss(eval_df["target"], np.clip(eval_df["naive_p"], 1e-7, 1.0 - 1e-7))
-    ll_cal = log_loss(eval_df["target"], np.clip(eval_df["cal_p"], 1e-7, 1.0 - 1e-7))
+    cal_win_val = calibrate_race_probabilities(
+        win_raw_val, X_val["race_id"].to_numpy(),
+        temperature=win_cal["temperature"], tail_alpha=win_cal["tail_alpha"],
+    )
+    cal_pl_val = calibrate_place_probabilities(
+        place_raw_val, X_val["race_id"].to_numpy(),
+        temperature=place_cal["temperature"],
+    )
+    ll_win = log_loss(y_val_win[eval_mask], np.clip(cal_win_val[eval_mask], 1e-7, 1.0 - 1e-7))
+    ll_pl = log_loss(y_val_place[eval_mask], np.clip(cal_pl_val[eval_mask], 1e-7, 1.0 - 1e-7))
 
-    print(f"検証結果（直近 {len(val_races):,} レース）: ROC-AUC = {auc:.4f}")
-    print(f"キャリブレーション: temperature={cal_params['temperature']}, tail_alpha={cal_params['tail_alpha']}")
-    print(f"未知レース後半（{len(eval_rids):,}R）LogLoss: 補正前 {ll_naive:.4f} -> 補正後 {ll_cal:.4f}")
+    print(f"検証結果（直近 {len(val_races):,} レース）:")
+    print(f"  単勝モデル   ROC-AUC = {win_auc:.4f} | 後半LogLoss = {ll_win:.4f} | 騎手超過係数 = {win_jockey_cfg['weight']} (上限±{win_jockey_cfg['flat_cap']} logit)")
+    print(f"  3着内モデル  ROC-AUC = {place_auc:.4f} | 後半LogLoss = {ll_pl:.4f} | 騎手超過係数 = {place_jockey_cfg['weight']} (上限±{place_jockey_cfg['flat_cap']} logit)")
+    print(f"  キャリブレーション: 単勝(temp={win_cal['temperature']}, tail={win_cal['tail_alpha']}) / 3着内(temp={place_cal['temperature']})")
 
-    booster_str = str(model.booster_.model_to_string())
+    win_booster_str = str(win_model.booster_.model_to_string())
+    place_booster_str = str(place_model.booster_.model_to_string())
+
     os.makedirs("models", exist_ok=True)
     artifact = {
-        "booster_str": booster_str,
+        "booster_str": win_booster_str,
+        "place_booster_str": place_booster_str,
+        "horse_feature_cols": [str(c) for c in HORSE_FEATURE_COLS],
         "feature_cols": [str(c) for c in FEATURE_COLS],
         "category_maps": cat_maps,
+        "win_jockey_cfg": win_jockey_cfg,
+        "place_jockey_cfg": place_jockey_cfg,
         "calibration": {
-            "temperature": float(cal_params["temperature"]),
-            "tail_alpha": float(cal_params["tail_alpha"]),
+            "temperature": float(win_cal["temperature"]),
+            "tail_alpha": float(win_cal["tail_alpha"]),
+        },
+        "place_calibration": {
+            "temperature": float(place_cal["temperature"]),
         },
         "n_races": int(n_total_races),
     }
     out_path = os.path.join("models", "keiba_lgbm.pkl")
     joblib.dump(artifact, out_path, protocol=4)
-    print(f"騎手ブレーキ＋レースレベル評価モデルを {out_path} に保存しました。")
+    print(f"騎手超過分離＋単勝＆3着内デュアルモデルを {out_path} に保存しました。")
 
 
 if __name__ == "__main__":

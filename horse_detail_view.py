@@ -19,6 +19,11 @@ VENUE_RE = re.compile(
 FIXED_HURDLE_VENUES = {"中山", "阪神"}
 MOVABLE_HURDLE_VENUES = {"東京", "京都", "中京", "新潟", "福島", "小倉"}
 
+LEFT_TURN_VENUES = {"東京", "新潟", "中京"}
+RIGHT_TURN_VENUES = {"中山", "阪神", "京都", "札幌", "函館", "福島", "小倉"}
+LONG_STRAIGHT_VENUES = {"東京", "新潟", "中京", "阪神", "京都"}
+COMPACT_VENUES = {"中山", "福島", "小倉", "札幌", "函館"}
+
 
 def _safe_int(val, default: int = 0) -> int:
     if val is None or pd.isna(val):
@@ -44,6 +49,24 @@ def _hurdle_course_type(venue: str) -> str:
         return "固定障害"
     if v in MOVABLE_HURDLE_VENUES:
         return "置き障害"
+    return ""
+
+
+def _turn_direction(venue: str) -> str:
+    v = str(venue or "").strip()
+    if v in LEFT_TURN_VENUES:
+        return "左回り"
+    if v in RIGHT_TURN_VENUES:
+        return "右回り"
+    return ""
+
+
+def _straight_category(venue: str) -> str:
+    v = str(venue or "").strip()
+    if v in LONG_STRAIGHT_VENUES:
+        return "大箱・直線長め"
+    if v in COMPACT_VENUES:
+        return "小回り・急コーナー"
     return ""
 
 
@@ -571,7 +594,7 @@ def _summarize_hurdle_tendencies(
     ・障害成績 vs 平地成績の分離
     ・初障害 / 障害2戦目（飛越慣れ）/ 経験馬の判定
     ・固定障害（中山・阪神） vs 置き障害（東京・京都・中京・新潟・福島・小倉）のコース系統ローテ
-    ・障害距離・脚質・馬場適性
+    ・今走馬場（道悪/良）・障害脚質
     """
     parsed = []
     for r in all_runs:
@@ -645,7 +668,7 @@ def _summarize_hurdle_tendencies(
         hw, hs, ht, ho, hpr = _stats(h_runs)
         rec_h = f"[{hw}-{hs}-{ht}-{ho}]"
         badges.append((f"障害{total_h_cnt}戦 {rec_h}", "#047857", "#ecfdf5"))
-        if hpr >= 0.40:
+        if hpr >= 0.40 and len(h_runs) >= 3:
             headline_parts.append(f"障害実績上位{rec_h}")
         else:
             headline_parts.append(f"障害キャリア{total_h_cnt}戦{rec_h}")
@@ -668,7 +691,7 @@ def _summarize_hurdle_tendencies(
                 bullets.append(
                     f"障害コース系統：今回の{target_venue}は『{cur_ctype}』。同系統の障害成績は {rec_ct}（複勝率{int(round(pr * 100))}%）。"
                 )
-                if pr >= 0.50 and len(same_type_runs) >= 2:
+                if pr >= 0.50 and len(same_type_runs) >= 3:
                     badges.append((f"{cur_ctype}得意 {rec_ct}", "#1d4ed8", "#eff6ff"))
                     if len(headline_parts) < 2:
                         headline_parts.append(f"{cur_ctype}コース巧者{rec_ct}")
@@ -712,13 +735,17 @@ def _summarize_hurdle_tendencies(
             else:
                 bullets.append("障害脚質：後方から飛越をリズム良くこなして終いに差し込むタイプです。")
 
-    target_pool = h_runs if len(h_runs) >= 2 else parsed
-    heavy_runs = [x for x in target_pool if any(k in x["condition"] for k in ("稍", "重", "不"))]
-    if len(heavy_runs) >= 2:
-        w, s, t, o, pr = _stats(heavy_runs)
-        if pr >= 0.45:
-            bullets.append(f"馬場適性：道悪（稍重〜不良）でも [{w}-{s}-{t}-{o}] とパワーを要する馬場を苦にしません。")
-            badges.append((f"道悪OK [{w}-{s}-{t}-{o}]", "#0369a1", "#f0f9ff"))
+    is_cur_heavy = any(k in str(target_cond) for k in ("稍", "重", "不"))
+    if is_cur_heavy:
+        target_pool = h_runs if len(h_runs) >= 2 else parsed
+        heavy_runs = [x for x in target_pool if any(k in x["condition"] for k in ("稍", "重", "不"))]
+        if len(heavy_runs) >= 2:
+            w, s, t, o, pr = _stats(heavy_runs)
+            if pr >= 0.50 and len(heavy_runs) >= 3:
+                bullets.append(f"馬場適性：今走と同じ道悪（稍重〜不良）で [{w}-{s}-{t}-{o}] とパワー馬場を苦にしません。")
+                badges.append((f"道悪OK [{w}-{s}-{t}-{o}]", "#0369a1", "#f0f9ff"))
+            else:
+                bullets.append(f"馬場適性：今走と同じ道悪（稍重〜不良）は [{w}-{s}-{t}-{o}]。")
 
     headline = "【障害戦分析】" + " ／ ".join(headline_parts[:2]) + "。"
     return {
@@ -742,8 +769,10 @@ def summarize_horse_tendencies(
     row: pd.Series | None = None,
 ) -> dict:
     """
-    取得した全戦績からコース適性・距離適性・季節傾向・馬場状態・脚質傾向を自動分析し、
-    一目でわかる概要テキストと適性バッジを生成する（障害レースは障害専用ロジックへ自動分岐）。
+    対象レースの条件（今回の競馬場・回り/直線系統・今回トラック＆距離帯・今回の季節・今走馬場）
+    に直結する相性だけを抽出して表示する。
+    ※ 今回の舞台と無関係な他場や別季節は表示しない。
+    ※ サンプル数ガード（3戦以上）を設け、2戦程度で「得意・好走傾向」と断定しない。
     """
     if "障" in str(target_surface):
         return _summarize_hurdle_tendencies(
@@ -772,7 +801,7 @@ def summarize_horse_tendencies(
 
     if not valid:
         return {
-            "headline": "戦績データが少ないため、近走の着順・騎手気配・調教を中心にご確認ください。",
+            "headline": f"戦績データが少ないため、{target_venue}コースでの適性は近走内容・調教を中心にご確認ください。",
             "bullets": [],
             "badges": [],
             "is_hurdle": False,
@@ -786,99 +815,134 @@ def summarize_horse_tendencies(
         p_rate = (w + s + t) / n if n > 0 else 0.0
         return w, s, t, n - (w + s + t), p_rate
 
+    surf_short = "ダ" if "ダ" in str(target_surface) else "芝"
+    cur_turn = _turn_direction(target_venue)
+    cur_straight = _straight_category(target_venue)
+    cur_sea = _season_label(target_date.replace("-", "/"))
+
     bullets = []
     badges = []
     headline_parts = []
+    caution_parts = []
 
-    by_venue: dict[str, list[dict]] = {}
-    for x in valid:
-        v = x["venue"]
-        if v and v != "-":
-            by_venue.setdefault(v, []).append(x)
+    # 1. 今回の競馬場（同トラック優先＋全成績）
+    cur_v_runs = [x for x in valid if x["venue"] == target_venue]
+    cur_v_same_surf = [x for x in cur_v_runs if x["distance"].startswith(surf_short)]
+    v_eval = cur_v_same_surf if cur_v_same_surf else cur_v_runs
+    v_label = f"{target_venue}{surf_short}" if cur_v_same_surf else f"{target_venue}"
 
-    cur_v_runs = by_venue.get(target_venue, [])
-    if cur_v_runs:
-        w, s, t, o, pr = _stats(cur_v_runs)
+    if v_eval:
+        w, s, t, o, pr = _stats(v_eval)
+        n_v = len(v_eval)
         rec = f"[{w}-{s}-{t}-{o}]"
-        if pr >= 0.50 and len(cur_v_runs) >= 2:
-            headline_parts.append(f"{target_venue}コース巧者{rec}")
-            bullets.append(f"舞台適性：今回の{target_venue}コースは {rec}（複勝率{int(round(pr * 100))}%）と好相性です。")
-            badges.append((f"{target_venue}得意 {rec}", "#047857", "#ecfdf5"))
-        elif (w + s + t) == 0 and len(cur_v_runs) >= 3:
-            bullets.append(f"舞台適性：今回の{target_venue}コースは {rec} とやや苦戦傾向です。")
-            badges.append((f"{target_venue}苦戦 {rec}", "#b45309", "#fffbeb"))
+        if n_v >= 3 and pr >= 0.50:
+            headline_parts.append(f"{v_label}コース好相性{rec}")
+            bullets.append(f"コース相性：{v_label}は {rec}（複勝率{int(round(pr * 100))}%）と実績十分の舞台です。")
+            badges.append((f"{v_label}得意 {rec}", "#047857", "#ecfdf5"))
+        elif n_v >= 3 and (w + s + t) == 0:
+            caution_parts.append(f"{v_label}コース苦戦{rec}")
+            bullets.append(f"コース相性：{v_label}は {rec} と馬券圏内がなく割引材料です。")
+            badges.append((f"{v_label}苦戦 {rec}", "#b45309", "#fffbeb"))
+        elif n_v == 2 and (w + s + t) == 2:
+            headline_parts.append(f"{v_label}で2戦2好走{rec}")
+            bullets.append(f"コース相性：{v_label}は {rec}（2戦とも馬券内）と相性の良さを示しています。")
+            badges.append((f"{v_label}連対圏 {rec}", "#047857", "#ecfdf5"))
         else:
-            bullets.append(f"舞台適性：今回の{target_venue}コースは {rec}。")
+            bullets.append(f"コース相性：{v_label}は {rec}（出走{n_v}戦）。")
     else:
-        bullets.append(f"舞台適性：{target_venue}コースは今回が初出走です。")
+        bullets.append(f"コース相性：{target_venue}コースは今回が初出走です。")
 
-    best_v = None
-    best_v_score = (-1.0, 0)
-    for v, sub in by_venue.items():
-        if len(sub) < 2:
-            continue
-        w, s, t, o, pr = _stats(sub)
-        if pr >= 0.50 and (pr, len(sub)) > best_v_score:
-            best_v_score = (pr, len(sub))
-            best_v = (v, w, s, t, o, pr)
-    if best_v and best_v[0] != target_venue:
-        v, w, s, t, o, pr = best_v
-        bullets.append(f"得意コース：{v}コースで [{w}-{s}-{t}-{o}]（複勝率{int(round(pr * 100))}%）と良績を残しています。")
-        if not headline_parts:
-            headline_parts.append(f"{v}コース好走歴あり[{w}-{s}-{t}-{o}]")
+    # 2. 今回のコース系統（左回り / 右回り、大箱 / 小回り）
+    if cur_turn:
+        turn_runs = [x for x in valid if _turn_direction(x["venue"]) == cur_turn and x["distance"].startswith(surf_short)]
+        if not turn_runs:
+            turn_runs = [x for x in valid if _turn_direction(x["venue"]) == cur_turn]
+        if len(turn_runs) >= 3:
+            w, s, t, o, pr = _stats(turn_runs)
+            rec = f"[{w}-{s}-{t}-{o}]"
+            if pr >= 0.50:
+                bullets.append(f"回り適性：{target_venue}と同じ『{cur_turn}』は {rec}（複勝率{int(round(pr * 100))}%）と得意です。")
+                badges.append((f"{cur_turn}得意 {rec}", "#047857", "#ecfdf5"))
+                if not headline_parts:
+                    headline_parts.append(f"{cur_turn}コース得意{rec}")
+            elif pr <= 0.15 and len(turn_runs) >= 4:
+                bullets.append(f"回り適性：{target_venue}と同じ『{cur_turn}』は {rec}（複勝率{int(round(pr * 100))}%）とやや苦戦傾向です。")
+                badges.append((f"{cur_turn}苦戦 {rec}", "#b45309", "#fffbeb"))
+                if not caution_parts:
+                    caution_parts.append(f"{cur_turn}はやや苦戦{rec}")
+            else:
+                bullets.append(f"回り適性：{target_venue}と同じ『{cur_turn}』は {rec}（複勝率{int(round(pr * 100))}%）。")
+        elif len(turn_runs) > 0 and not v_eval:
+            w, s, t, o, _ = _stats(turn_runs)
+            bullets.append(f"回り適性：{target_venue}と同じ『{cur_turn}』はこれまで [{w}-{s}-{t}-{o}]（{len(turn_runs)}戦）。")
 
-    surf_short = "ダ" if "ダ" in str(target_surface) else "芝"
+    if not v_eval and cur_straight:
+        st_runs = [x for x in valid if _straight_category(x["venue"]) == cur_straight]
+        if len(st_runs) >= 3:
+            w, s, t, o, pr = _stats(st_runs)
+            rec = f"[{w}-{s}-{t}-{o}]"
+            if pr >= 0.50:
+                bullets.append(f"コース形態：{target_venue}と同じ『{cur_straight}』コースは {rec}（複勝率{int(round(pr * 100))}%）と合います。")
+            elif (w + s + t) == 0:
+                bullets.append(f"コース形態：{target_venue}と同じ『{cur_straight}』コースは {rec} と未好走です。")
+
+    # 3. 今回のトラック＆距離帯（±200m以内）
     near_dist_runs = []
     for x in valid:
         m = re.search(r"([芝ダ障])(\d{3,4})", x["distance"])
         if m and m.group(1) == surf_short and abs(int(m.group(2)) - int(target_distance)) <= 200:
             near_dist_runs.append(x)
+
     if near_dist_runs:
         w, s, t, o, pr = _stats(near_dist_runs)
+        n_d = len(near_dist_runs)
         rec = f"[{w}-{s}-{t}-{o}]"
-        if pr >= 0.50 and len(near_dist_runs) >= 2:
-            bullets.append(f"距離適性：{surf_short}{target_distance}m前後（±200m）で {rec} と安定して走れています。")
-            badges.append((f"{surf_short}{target_distance}m前後 {rec}", "#1d4ed8", "#eff6ff"))
-            if not headline_parts:
+        if n_d >= 3 and pr >= 0.50:
+            bullets.append(f"距離適性：{surf_short}{target_distance}m前後（±200m）は {rec}（複勝率{int(round(pr * 100))}%）と安定しています。")
+            badges.append((f"{surf_short}{target_distance}m帯 {rec}", "#1d4ed8", "#eff6ff"))
+            if len(headline_parts) < 2:
                 headline_parts.append(f"{surf_short}{target_distance}m前後で安定{rec}")
+        elif n_d >= 4 and (w + s + t) == 0:
+            bullets.append(f"距離適性：{surf_short}{target_distance}m前後（±200m）は {rec} と結果が出ていません。")
+            badges.append((f"{surf_short}{target_distance}m帯苦戦", "#b45309", "#fffbeb"))
         else:
-            bullets.append(f"距離適性：{surf_short}{target_distance}m前後（±200m）は {rec}。")
+            bullets.append(f"距離適性：{surf_short}{target_distance}m前後（±200m）は {rec}（{n_d}戦）。")
+    else:
+        bullets.append(f"距離適性：{surf_short}{target_distance}m前後（±200m）は今回が初距離帯です。")
 
-    by_season: dict[str, list[dict]] = {}
-    for x in valid:
-        sea = _season_label(x["date"])
-        if sea:
-            by_season.setdefault(sea, []).append(x)
+    # 4. 今走と同じ季節の成績のみ（無関係な別季節は表示しない）
+    if cur_sea:
+        cur_sea_runs = [x for x in valid if _season_label(x["date"]) == cur_sea]
+        if len(cur_sea_runs) >= 3:
+            w, s, t, o, pr = _stats(cur_sea_runs)
+            rec = f"[{w}-{s}-{t}-{o}]"
+            if pr >= 0.50:
+                bullets.append(f"時期適性：今走と同じ{cur_sea}は {rec}（複勝率{int(round(pr * 100))}%）と好走シーズンです。")
+                badges.append((f"{cur_sea}好調 {rec}", "#7c3aed", "#f5f3ff"))
+                if len(headline_parts) < 2:
+                    headline_parts.append(f"{cur_sea}好調{rec}")
+            elif (w + s + t) == 0 and len(cur_sea_runs) >= 4:
+                bullets.append(f"時期適性：今走と同じ{cur_sea}は {rec} とやや不振傾向です。")
+            else:
+                bullets.append(f"時期適性：今走と同じ{cur_sea}は {rec}（{len(cur_sea_runs)}戦）。")
 
-    cur_sea = _season_label(target_date.replace("-", "/"))
-    best_sea = None
-    best_sea_score = (-1.0, 0)
-    for sea, sub in by_season.items():
-        if len(sub) < 2:
-            continue
-        w, s, t, o, pr = _stats(sub)
-        if pr >= 0.50 and (pr, len(sub)) > best_sea_score:
-            best_sea_score = (pr, len(sub))
-            best_sea = (sea, w, s, t, o, pr)
+    # 5. 今走が道悪のときのみ道悪相性を表示
+    is_cur_heavy = any(k in str(target_cond) for k in ("稍", "重", "不"))
+    if is_cur_heavy:
+        heavy_runs = [x for x in valid if any(k in x["condition"] for k in ("稍", "重", "不"))]
+        if len(heavy_runs) >= 2:
+            w, s, t, o, pr = _stats(heavy_runs)
+            rec = f"[{w}-{s}-{t}-{o}]"
+            if len(heavy_runs) >= 3 and pr >= 0.50:
+                bullets.append(f"馬場相性：今走と同じ道悪（稍重〜不良）で {rec} とパワー馬場を苦にしません。")
+                badges.append((f"道悪OK {rec}", "#0369a1", "#f0f9ff"))
+            elif len(heavy_runs) >= 3 and (w + s + t) == 0:
+                bullets.append(f"馬場相性：今走と同じ道悪（稍重〜不良）は {rec} と良馬場向きです。")
+                badges.append((f"道悪苦戦 {rec}", "#b45309", "#fffbeb"))
+            else:
+                bullets.append(f"馬場相性：今走と同じ道悪（稍重〜不良）は {rec}。")
 
-    if best_sea:
-        sea, w, s, t, o, pr = best_sea
-        if sea == cur_sea:
-            bullets.append(f"季節傾向：今走と同じ{sea}は [{w}-{s}-{t}-{o}]（複勝率{int(round(pr * 100))}%）と好走シーズンです。")
-            headline_parts.append(f"{sea}に好走集中[{w}-{s}-{t}-{o}]")
-            badges.append((f"{sea}好調 [{w}-{s}-{t}-{o}]", "#7c3aed", "#f5f3ff"))
-        else:
-            bullets.append(f"季節傾向：{sea}に [{w}-{s}-{t}-{o}]（複勝率{int(round(pr * 100))}%）と実績が集中しています。")
-
-    heavy_runs = [x for x in valid if any(k in x["condition"] for k in ("稍", "重", "不"))]
-    if len(heavy_runs) >= 2:
-        w, s, t, o, pr = _stats(heavy_runs)
-        if pr >= 0.50:
-            bullets.append(f"馬場適性：道悪（稍重〜不良）でも [{w}-{s}-{t}-{o}] とパワーを要する馬場を苦にしません。")
-            badges.append((f"道悪OK [{w}-{s}-{t}-{o}]", "#0369a1", "#f0f9ff"))
-        elif (w + s + t) == 0 and len(heavy_runs) >= 3:
-            bullets.append(f"馬場適性：道悪（稍重〜不良）は [{w}-{s}-{t}-{o}] と良馬場向きです。")
-
+    # 6. 脚質傾向（通過順から推定）
     first_corners = []
     for x in valid[:8]:
         m_p = re.match(r"^(\d+)", x["passing"].strip())
@@ -898,10 +962,14 @@ def summarize_horse_tendencies(
         bullets.append(f"脚質傾向：{style_txt}です。")
 
     if headline_parts:
-        headline = "この馬は " + " ／ ".join(headline_parts[:2]) + " の傾向があります。"
+        headline = f"【{target_venue}{surf_short}{target_distance}m 相性】" + " ／ ".join(headline_parts[:2]) + "。"
+    elif caution_parts:
+        headline = f"【{target_venue}{surf_short}{target_distance}m 相性】" + " ／ ".join(caution_parts[:2]) + "（条件面に課題あり）。"
+    elif not v_eval:
+        headline = f"【{target_venue}{surf_short}{target_distance}m 相性】{target_venue}は初出走。{cur_turn or '同条件'}・距離帯の実績で適性を確認してください。"
     else:
-        w, s, t, o, pr = _stats(valid)
-        headline = f"集計戦績 [{w}-{s}-{t}-{o}]（複勝率{int(round(pr * 100))}%）。大きな偏りは少なく条件を問わず走るタイプです。"
+        w, s, t, o, pr = _stats(v_eval)
+        headline = f"【{target_venue}{surf_short}{target_distance}m 相性】{v_label}成績 [{w}-{s}-{t}-{o}]（{len(v_eval)}戦）。大きな偏りはなく地力勝負です。"
 
     return {
         "headline": headline,
@@ -926,6 +994,10 @@ def analyze_feature_contributions(
     df_reset = race_df.reset_index(drop=True)
     feat_df, _ = train_model.create_features(df_reset, category_maps=category_maps)
     feat_df = feat_df.reset_index(drop=True)
+    for col in feature_cols:
+        if col not in feat_df.columns:
+            feat_df[col] = np.nan
+
     base_raw = np.clip(model.predict_proba(feat_df[feature_cols])[:, 1], 1e-6, 1.0)
     base_probs = base_raw / base_raw.sum()
 
@@ -975,15 +1047,25 @@ def analyze_feature_contributions(
             "jockey_id", "jockey_win_rate", "jockey_place_rate",
             "jockey_surface_win_rate", "jockey_venue_win_rate",
             "rel_jockey_win_rate", "jockey_upgrade",
+            "jockey_excess_win", "jockey_excess_place",
+            "jockey_surface_excess_win", "jockey_excess_upgrade",
         )
         if c in feature_cols
     ]
     trainer_cols = [
-        c for c in ("trainer_id", "trainer_win_rate", "trainer_place_rate")
+        c for c in (
+            "trainer_id", "trainer_win_rate", "trainer_place_rate",
+            "trainer_excess_win", "trainer_excess_place",
+        )
         if c in feature_cols
     ]
     grade_cols = [
-        c for c in ("prev1_grade", "prev2_grade", "prev3_grade", "max_prev_grade", "grade_diff")
+        c for c in (
+            "prev1_grade", "prev2_grade", "prev3_grade",
+            "avg_prev_grade", "max_prev_grade", "grade_diff",
+            "max_grade_gap", "race_avg_prev_grade", "rel_prev_grade",
+            "prev1_level_score", "avg_level_score", "rel_level_score",
+        )
         if c in feature_cols
     ]
     hurdle_cols = [
@@ -998,7 +1080,7 @@ def analyze_feature_contributions(
             "desc": rank_desc,
         },
         {
-            "name": "前走レース格・実績",
+            "name": "レース格・レベル実績",
             "cols": grade_cols,
             "desc": grade_desc,
         },
@@ -1008,7 +1090,7 @@ def analyze_feature_contributions(
             "desc": td_desc,
         },
         {
-            "name": "騎手実績・適性",
+            "name": "騎手超過実績",
             "cols": jockey_cols,
             "desc": jk_v,
         },
@@ -1089,19 +1171,20 @@ def build_signal_explanation(
     ev = _safe_float(row.get("単勝期待値(EV)"), 0.0)
     odds = _safe_float(row.get("win_odds"), 10.0)
     ability = _safe_float(row.get("ability_score"), 50.0)
+    sig_html = str(row.get("signal_html", ""))
 
     mkt_implied_pct = (0.80 / max(odds, 1.05)) * 100.0
     gap_pct = win_p - mkt_implied_pct
 
-    if ai_rank == 1 and not (exclude_fav1 and pop == 1):
+    if ">軸<" in sig_html:
         sig_label = "軸"
         sig_color = "#dc2626"
         sig_bg = "#fef2f2"
         main_reason = (
-            f"出走{len(race_df)}頭中でAI勝率1位（{win_p:.1f}%・能力値{ability:.1f}）、"
-            f"3着内率も{place_p:.1f}%と抜けており、馬券の中心『軸』判定。"
+            f"出走{len(race_df)}頭中で実力・安定感ともにトップ評価（AI{ai_rank}位・勝率{win_p:.1f}%・"
+            f"3着内率{place_p:.1f}%・能力値{ability:.1f}）のため、馬券の中心『軸』判定。"
         )
-    elif ev >= ev_threshold and win_p >= 4.0:
+    elif ">穴注目<" in sig_html or (ev >= ev_threshold and win_p >= 4.0):
         sig_label = "穴注目"
         sig_color = "#c2410c"
         sig_bg = "#fff7ed"
@@ -1109,7 +1192,7 @@ def build_signal_explanation(
             f"{pop}番人気（{odds:.1f}倍・市場評価{mkt_implied_pct:.1f}%）に対しAI勝率{win_p:.1f}%。"
             f"単勝EV {ev:.2f}（基準{ev_threshold:.2f}超）で妙味抜群のため『穴注目』判定。"
         )
-    elif ai_rank <= 6 or place_p >= 25.0:
+    elif ">紐候補<" in sig_html or ai_rank <= 6 or place_p >= 25.0:
         sig_label = "紐候補"
         sig_color = "#2563eb"
         sig_bg = "#eff6ff"
@@ -1168,7 +1251,7 @@ def render_horse_side_panel(
 ):
     """
     出走表の右側に並ぶインライン馬詳細パネルを描画する。
-    「‹ 前の馬 | 1 / N | 次の馬 ›」「✕」「シグナル根拠」「特徴・適性サマリー（障害特化対応）」「基本」「近5走」を表示。
+    「‹ 前の馬 | 1 / N | 次の馬 ›」「✕」「シグナル根拠」「対象コース相性サマリー」「基本」「近5走」を表示。
     """
     ordered_df = race_df.sort_values("ai_rank", ascending=True).reset_index(drop=True)
     total_n = len(ordered_df)
@@ -1323,12 +1406,12 @@ def render_horse_side_panel(
         )
 
         # 5. Webから基本プロフィール＆全戦績取得
-        with st.spinner("基本データ・戦績傾向を取得中..."):
+        with st.spinner("基本データ・コース相性を取得中..."):
             prof = fetch_horse_profile_and_past5(race_id=str(race_id), horse_num=h_num, horse_name=h_name)
 
         runs = prof.get("runs", [])
 
-        # 6. 特徴・適性サマリー（障害レースは障害コース特化分析、平地は平地コース分析）
+        # 6. 対象コース相性サマリー（今走条件のみに絞って表示）
         tendency = summarize_horse_tendencies(
             all_runs=runs,
             target_venue=venue_now,
@@ -1356,9 +1439,9 @@ def render_horse_side_panel(
             f'<ul style="margin:4px 0 0 0; padding-left:17px; font-size:0.77rem; color:#334155; line-height:1.45;">{t_bullets_html}</ul>'
             if t_bullets_html else ""
         )
-        sec_title_tend = "障害コース適性・ローテ診断" if is_hurdle_race else "特徴・適性サマリー"
+        sec_title_tend = "障害コース適性・ローテ診断" if is_hurdle_race else f"{venue_now}コース相性サマリー"
         st.markdown(
-            f'<div style="font-size:0.84rem; font-weight:800; color:#192442; border-left:3.5px solid #047857; padding-left:7px; margin:6px 0 6px 0;">{sec_title_tend}</div>'
+            f'<div style="font-size:0.84rem; font-weight:800; color:#192442; border-left:3.5px solid #047857; padding-left:7px; margin:6px 0 6px 0;">{html.escape(sec_title_tend)}</div>'
             '<div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:7px; padding:9px 11px; margin-bottom:12px;">'
             f'<div style="font-size:0.82rem; font-weight:800; color:#0f172a; line-height:1.45;">{t_head_esc}</div>'
             f'{badges_row_div}'
