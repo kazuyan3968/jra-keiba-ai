@@ -445,13 +445,15 @@ def fetch_shutuba_and_odds(race_id: str, date_str: str) -> dict:
             track_condition = cond
             break
 
-    # 馬ごとの行パース
+    # メインの出馬表テーブルのみから馬ごとの行を取得（二重取得を防止）
     rows: list[dict] = []
-    trs = soup.select("tr.HorseList")
+    trs = soup.select("table.Shutuba_Past5_Table tr.HorseList, table.Shutuba_Table tr.HorseList")
+    if not trs:
+        trs = soup.select("tr.HorseList")
     if not trs:
         html_text = _fetch_html(session, shutuba_url, referer="https://race.netkeiba.com/top/")
         soup = BeautifulSoup(html_text, "html.parser")
-        trs = soup.select("tr.HorseList")
+        trs = soup.select("table.Shutuba_Table tr.HorseList") or soup.select("tr.HorseList")
 
     for idx_row, tr in enumerate(trs, start=1):
         tr_cls = " ".join(tr.get("class") or [])
@@ -582,6 +584,7 @@ def fetch_shutuba_and_odds(race_id: str, date_str: str) -> dict:
 
     shutuba_df = pd.DataFrame(rows)
     if not shutuba_df.empty:
+        shutuba_df = shutuba_df.drop_duplicates(subset=["horse_num"], keep="first")
         shutuba_df = shutuba_df.sort_values("horse_num").reset_index(drop=True)
 
     return {
