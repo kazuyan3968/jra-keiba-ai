@@ -455,25 +455,30 @@ def fetch_shutuba_and_odds(race_id: str, date_str: str) -> dict:
         soup = BeautifulSoup(html_text, "html.parser")
         trs = soup.select("table.Shutuba_Table tr.HorseList") or soup.select("tr.HorseList")
 
-    for idx_row, tr in enumerate(trs, start=1):
+    for tr in trs:
         tr_cls = " ".join(tr.get("class") or [])
         if "Cancel" in tr_cls:
             continue
 
-        # 枠番・馬番
-        waku_el = tr.select_one("td[class*='Waku']")
-        umaban_el = tr.select_one("td[class*='Umaban']")
-        frame_num = int(re.sub(r"\D", "", waku_el.get_text(strip=True)) or min(8, (idx_row + 1) // 2)) if waku_el else min(8, (idx_row + 1) // 2)
-        horse_num = int(re.sub(r"\D", "", umaban_el.get_text(strip=True)) or idx_row) if umaban_el else idx_row
-
-        # 馬名・horse_id
+        # 馬名・horse_id が取れない行（馬以外のダミー行・広告行など）はスキップ
         horse_a = tr.select_one(".Horse02 a, .HorseName a, a[href*='/horse/']")
-        horse_name = horse_a.get_text(strip=True) if horse_a else f"馬{horse_num}"
+        if not horse_a:
+            continue
+        horse_name = horse_a.get_text(strip=True)
+        if not horse_name:
+            continue
+
         horse_id = ""
-        if horse_a and horse_a.get("href"):
+        if horse_a.get("href"):
             m_hid = re.search(r"/horse/(\d+)", horse_a["href"])
             if m_hid:
                 horse_id = m_hid.group(1)
+
+        # 枠番・馬番
+        waku_el = tr.select_one("td[class*='Waku']")
+        umaban_el = tr.select_one("td[class*='Umaban']")
+        frame_num = int(re.sub(r"\D", "", waku_el.get_text(strip=True)) or min(8, (len(rows) + 2) // 2)) if waku_el else min(8, (len(rows) + 2) // 2)
+        horse_num = int(re.sub(r"\D", "", umaban_el.get_text(strip=True)) or (len(rows) + 1)) if umaban_el else (len(rows) + 1)
 
         # 騎手・斤量
         jockey_el = tr.select_one(".Jockey a, a[href*='/jockey/']")
