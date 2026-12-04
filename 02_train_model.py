@@ -57,6 +57,17 @@ HORSE_FEATURE_COLS = [
     "prev1_level_score",
     "avg_level_score",
     "rel_level_score",
+    # --- ローテーション・条件替わり・馬自身のコース/距離適性 ---
+    "days_since_prev",
+    "is_long_layoff",
+    "dist_diff",
+    "abs_dist_diff",
+    "surface_change",
+    "horse_career_runs",
+    "horse_career_place_rate",
+    "horse_same_surf_place_rate",
+    "horse_same_venue_place_rate",
+    "horse_same_dist_place_rate",
 ]
 
 JOCKEY_EXCESS_COLS = [
@@ -358,6 +369,12 @@ def _normalize_surface_series(s: pd.Series) -> pd.Series:
     return out
 
 
+def _dist_bucket_series(dist_s: pd.Series) -> pd.Series:
+    d = pd.to_numeric(dist_s, errors="coerce").fillna(1800.0)
+    b = (np.round(d / 400.0) * 400).astype(int).astype(str)
+    return b
+
+
 def normalize_raw_columns(df: pd.DataFrame) -> pd.DataFrame:
     data = df.copy()
     alias_groups = {
@@ -485,13 +502,39 @@ def build_entity_stats_artifact(train_df: pd.DataFrame) -> dict:
             return {str(k): round(float(v), 5) for k, v in vals.items()}
         return {"|".join(str(x) for x in k): round(float(v), 5) for k, v in vals.items()}
 
-    return {
+    stats_out = {
         "jockey_excess_win": _agg_excess(["jockey_clean"], "excess_win", 80.0, EXCESS_RATE_CLIP),
         "jockey_excess_place": _agg_excess(["jockey_clean"], "excess_place", 80.0, EXCESS_RATE_CLIP),
         "jockey_surface_excess_win": _agg_excess(["jockey_clean", "surface_clean"], "excess_win", 50.0, EXCESS_RATE_CLIP),
         "trainer_excess_win": _agg_excess(["trainer_clean"], "excess_win", 80.0, TRAINER_EXCESS_CLIP),
         "trainer_excess_place": _agg_excess(["trainer_clean"], "excess_place", 80.0, TRAINER_EXCESS_CLIP),
     }
+
+    if "horse_name" in df.columns:
+        df["_h_norm"] = df["horse_name"].fillna("").astype(str).str.replace(r"\s+", "", regex=True)
+        df["_dist_b"] = _dist_bucket_series(df["distance"])
+        df["_venue_c"] = df["venue"].fillna("UNKNOWN").astype(str).str.strip()
+        h_valid = df[df["_h_norm"] != ""].sort_values(["_h_norm", "date", "race_id"])
+
+        def _agg_horse_place(cols: list[str], prior_w: float, prior_p: float = 0.22) -> dict:
+            g = h_valid.groupby(cols).agg(cnt=("is_place", "count"), s=("is_place", "sum"))
+            vals = (g["s"] + prior_w * prior_p) / (g["cnt"] + prior_w)
+            if len(cols) == 1:
+                return {str(k): round(float(v), 4) for k, v in vals.items()}
+            return {"|".join(str(x) for x in k): round(float(v), 4) for k, v in vals.items()}
+
+        h_cnt = h_valid.groupby("_h_norm")["is_place"].count()
+        last_rows = h_valid.groupby("_h_norm").tail(1)
+        stats_out["horse_career_runs"] = {str(k): int(v) for k, v in h_cnt.items()}
+        stats_out["horse_career_place_rate"] = _agg_horse_place(["_h_norm"], 4.0)
+        stats_out["horse_same_surf_place_rate"] = _agg_horse_place(["_h_norm", "surface_clean"], 3.0)
+        stats_out["horse_same_venue_place_rate"] = _agg_horse_place(["_h_norm", "_venue_c"], 3.0)
+        stats_out["horse_same_dist_place_rate"] = _agg_horse_place(["_h_norm", "_dist_b"], 3.0)
+        stats_out["horse_last_date"] = dict(zip(last_rows["_h_norm"].astype(str), last_rows["date"].astype(str)))
+        stats_out["horse_last_dist"] = dict(zip(last_rows["_h_norm"].astype(str), pd.to_numeric(last_rows["distance"], errors="coerce").fillna(1800.0).astype(float)))
+        stats_out["horse_last_surf"] = dict(zip(last_rows["_h_norm"].astype(str), last_rows["surface_clean"].astype(str)))
+
+    return stats_out
 
 
 def create_features(
@@ -552,10 +595,19 @@ def create_features(
     is_hurdle = (data["surface"] == "障害").to_numpy(dtype=bool)
     data["is_hurdle_race"] = is_hurdle.astype(float)
 
+    data["_h_norm"] = (
+        data["horse_name"].fillna("").astype(str).str.replace(r"\s+", "", regex=True)
+        if "horse_name" in data.columns
+        else ""
+    )
+    data["_dist_b"] = _dist_bucket_series(data["distance"])
+    cur_dt = pd.to_datetime(data["date"], errors="coerce")
+
     if is_training and "horse_name" in data.columns:
-        tmp_h = data[["date", "race_id", "horse_name", "current_grade", "surface"]].copy()
-        tmp_h["_h_norm"] = tmp_h["horse_name"].fillna("").astype(str).str.replace(r"\s+", "", regex=True)
+        tmp_h = data[["date", "race_id", "_h_norm", "current_grade", "surface", "distance", "venue", "_dist_b"]].copy()
+        tmp_h["_dt"] = cur_dt
         tmp_h["_rank_num"] = pd.to_numeric(data["finish_rank"], errors="coerce") if "finish_rank" in data.columns else np.nan
+        tmp_h["_is_pl"] = (tmp_h["_rank_num"] <= 3).astype(float)
         tmp_h["_is_h"] = (tmp_h["surface"] == "障害").astype(float)
         tmp_h = tmp_h.sort_values(["_h_norm", "date", "race_id"])
 
@@ -583,6 +635,27 @@ def create_features(
 
         cum_hurdle = (tmp_h.groupby("_h_norm")["_is_h"].cumsum() - tmp_h["_is_h"]).where(valid_h, 0.0)
         data.loc[tmp_h.index, "hurdle_exp_count"] = cum_hurdle.to_numpy(dtype=float)
+
+        prev_dt = tmp_h.groupby("_h_norm")["_dt"].shift(1)
+        days_gap = (tmp_h["_dt"] - prev_dt).dt.days.where(valid_h, np.nan).clip(lower=1.0, upper=365.0)
+        data.loc[tmp_h.index, "days_since_prev"] = days_gap.to_numpy(dtype=float)
+
+        prev_dist = tmp_h.groupby("_h_norm")["distance"].shift(1).where(valid_h, np.nan)
+        data.loc[tmp_h.index, "dist_diff"] = (tmp_h["distance"] - prev_dist).to_numpy(dtype=float)
+
+        c_cnt = tmp_h.groupby("_h_norm").cumcount().astype(float)
+        c_pl = tmp_h.groupby("_h_norm")["_is_pl"].cumsum() - tmp_h["_is_pl"]
+        data.loc[tmp_h.index, "horse_career_runs"] = np.where(valid_h, c_cnt, 0.0)
+        data.loc[tmp_h.index, "horse_career_place_rate"] = np.where(valid_h, (c_pl + 4.0 * 0.22) / (c_cnt + 4.0), 0.22)
+
+        for grp_col, out_col in (
+            ("surface", "horse_same_surf_place_rate"),
+            ("venue", "horse_same_venue_place_rate"),
+            ("_dist_b", "horse_same_dist_place_rate"),
+        ):
+            g_cnt = tmp_h.groupby(["_h_norm", grp_col]).cumcount().astype(float)
+            g_pl = tmp_h.groupby(["_h_norm", grp_col])["_is_pl"].cumsum() - tmp_h["_is_pl"]
+            data.loc[tmp_h.index, out_col] = np.where(valid_h, (g_pl + 3.0 * 0.22) / (g_cnt + 3.0), 0.22)
     else:
         if "past_hurdle_runs5" in data.columns and pd.to_numeric(data["past_hurdle_runs5"], errors="coerce").notna().any():
             data["hurdle_exp_count"] = pd.to_numeric(data["past_hurdle_runs5"], errors="coerce").fillna(0.0)
@@ -593,6 +666,36 @@ def create_features(
                 + (data["prev3_surface"] == "障害").astype(float)
             )
             data["hurdle_exp_count"] = h_cnt
+
+        stats_inf = (category_maps or {}).get("stats") or {}
+        h_runs_map = stats_inf.get("horse_career_runs", {})
+        h_pl_map = stats_inf.get("horse_career_place_rate", {})
+        h_sf_map = stats_inf.get("horse_same_surf_place_rate", {})
+        h_vn_map = stats_inf.get("horse_same_venue_place_rate", {})
+        h_ds_map = stats_inf.get("horse_same_dist_place_rate", {})
+        h_ld_map = stats_inf.get("horse_last_date", {})
+        h_ldist_map = stats_inf.get("horse_last_dist", {})
+        h_lsurf_map = stats_inf.get("horse_last_surf", {})
+
+        data["horse_career_runs"] = data["_h_norm"].map(h_runs_map).fillna(0.0).astype(float)
+        data["horse_career_place_rate"] = data["_h_norm"].map(h_pl_map).fillna(0.22).astype(float)
+        data["horse_same_surf_place_rate"] = (data["_h_norm"] + "|" + data["surface"]).map(h_sf_map).fillna(0.22).astype(float)
+        data["horse_same_venue_place_rate"] = (data["_h_norm"] + "|" + data["venue"]).map(h_vn_map).fillna(0.22).astype(float)
+        data["horse_same_dist_place_rate"] = (data["_h_norm"] + "|" + data["_dist_b"]).map(h_ds_map).fillna(0.22).astype(float)
+
+        last_dt = pd.to_datetime(data["_h_norm"].map(h_ld_map), errors="coerce")
+        days_gap_inf = (cur_dt - last_dt).dt.days
+        data["days_since_prev"] = np.where((days_gap_inf >= 1) & (days_gap_inf <= 365), days_gap_inf, np.nan)
+
+        last_dist = pd.to_numeric(data["_h_norm"].map(h_ldist_map), errors="coerce")
+        data["dist_diff"] = data["distance"] - last_dist
+
+        last_surf = data["_h_norm"].map(h_lsurf_map).fillna("UNKNOWN")
+        data["prev1_surface"] = np.where(data["prev1_surface"] == "UNKNOWN", last_surf, data["prev1_surface"])
+
+    data["is_long_layoff"] = (data["days_since_prev"] >= 90.0).astype(float)
+    data["abs_dist_diff"] = data["dist_diff"].abs()
+    data["surface_change"] = ((data["prev1_surface"] != "UNKNOWN") & (data["prev1_surface"] != data["surface"])).astype(float)
 
     valid_p5 = pd.to_numeric(data["valid_past_runs5"], errors="coerce").fillna(3.0) if "valid_past_runs5" in data.columns else 3.0
     has_past_info = (
@@ -673,8 +776,7 @@ def create_features(
         data["_ex_p"] = is_p - mkt_p
 
         if "horse_name" in data.columns:
-            tmp_h = data[["date", "race_id", "horse_name", "jockey_clean"]].copy()
-            tmp_h["_h_norm"] = tmp_h["horse_name"].fillna("").astype(str).str.replace(r"\s+", "", regex=True)
+            tmp_h = data[["date", "race_id", "_h_norm", "jockey_clean"]].copy()
             tmp_h = tmp_h.sort_values(["_h_norm", "date", "race_id"])
             shifted_j = tmp_h.groupby("_h_norm")["jockey_clean"].shift(1).fillna("UNKNOWN")
             shifted_j = shifted_j.where(tmp_h["_h_norm"] != "", "UNKNOWN")
@@ -742,6 +844,8 @@ def create_features(
         )
         prev_ex = np.where(data["prev1_jockey_clean"] == "UNKNOWN", data["jockey_excess_win"], prev_ex)
         data["jockey_excess_upgrade"] = np.clip(data["jockey_excess_win"] - prev_ex, -0.03, 0.03)
+
+    data = data.drop(columns=["_h_norm", "_dist_b"], errors="ignore")
 
     if category_maps is None:
         new_maps = {"stats": stats_dict}
@@ -1047,7 +1151,7 @@ def main():
         verbose=-1,
     )
 
-    print("【1/2】単勝モデルを学習中（騎手バイアス完全排除・馬実力＆レースレベル特化）...")
+    print("【1/2】単勝モデルを学習中（ローテ・距離増減・コース適性＋騎手バイアス排除）...")
     win_model = lgb.LGBMClassifier(**lgbm_params)
     win_model.fit(
         X_train[HORSE_FEATURE_COLS],
@@ -1097,8 +1201,8 @@ def main():
     ll_pl = log_loss(y_val_place[eval_mask], np.clip(cal_pl_val[eval_mask], 1e-7, 1.0 - 1e-7))
 
     print(f"検証結果（直近 {len(val_races):,} レース）:")
-    print(f"  単勝モデル   ROC-AUC = {win_auc:.4f} | 後半LogLoss = {ll_win:.4f} | 騎手超過係数 = {win_jockey_cfg['weight']} (上限±{win_jockey_cfg['flat_cap']} logit)")
-    print(f"  3着内モデル  ROC-AUC = {place_auc:.4f} | 後半LogLoss = {ll_pl:.4f} | 騎手超過係数 = {place_jockey_cfg['weight']} (上限±{place_jockey_cfg['flat_cap']} logit)")
+    print(f"  単勝モデル   ROC-AUC = {win_auc:.4f} | 後半LogLoss = {ll_win:.4f} | 騎手超過係数 = {win_jockey_cfg['weight']}")
+    print(f"  3着内モデル  ROC-AUC = {place_auc:.4f} | 後半LogLoss = {ll_pl:.4f} | 騎手超過係数 = {place_jockey_cfg['weight']}")
     print(f"  キャリブレーション: 単勝(temp={win_cal['temperature']}, tail={win_cal['tail_alpha']}) / 3着内(temp={place_cal['temperature']})")
 
     win_booster_str = str(win_model.booster_.model_to_string())
@@ -1124,7 +1228,7 @@ def main():
     }
     out_path = os.path.join("models", "keiba_lgbm.pkl")
     joblib.dump(artifact, out_path, protocol=4)
-    print(f"騎手超過分離＋単勝＆3着内デュアルモデルを {out_path} に保存しました。")
+    print(f"精度強化デュアルモデルを {out_path} に保存しました。")
 
 
 if __name__ == "__main__":

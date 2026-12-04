@@ -1,51 +1,60 @@
-import itertools
+from itertools import combinations, permutations
 import numpy as np
 import pandas as pd
 
 
 def calculate_horse_place_probs(df: pd.DataFrame, prob_col: str = "win_prob") -> pd.DataFrame:
     """
-    ハービル公式（Harville formula）により、各馬の
-    ・勝率 (pred_win_pct)
-    ・2着内率 (pred_quinella_pct)
-    ・3着内率 (pred_place_pct)
-    を算出してDataFrameに追加して返す。
+    ハービル公式を用いて各馬の1着・2着内（連対）・3着内（複勝）確率（%）を算出する。
     """
     res = df.copy().reset_index(drop=True)
     p = np.clip(res[prob_col].to_numpy(dtype=float), 1e-6, 1.0)
     p = p / p.sum()
     n = len(p)
 
-    p2 = np.zeros(n, dtype=float)
-    for i in range(n):
-        denom = np.maximum(1.0 - p, 1e-9)
-        terms = p * (p[i] / denom)
-        terms[i] = 0.0
-        p2[i] = float(terms.sum())
+    if n <= 1:
+        res["pred_win_pct"] = 100.0
+        res["pred_quinella_pct"] = 100.0
+        res["pred_place_pct"] = 100.0
+        return res
 
-    p3 = np.zeros(n, dtype=float)
-    if n >= 3:
+    inv_rem1 = 1.0 / np.maximum(1.0 - p, 1e-9)
+    sum_all = float(np.sum(p * inv_rem1))
+    p2 = p * (sum_all - p * inv_rem1)
+
+    if n <= 3:
+        p3 = np.maximum(0.0, 1.0 - p - p2)
+    else:
+        p3 = np.zeros(n, dtype=float)
         for j in range(n):
             pj = p[j]
             rem1 = max(1.0 - pj, 1e-9)
             for k in range(n):
                 if k == j:
                     continue
-                pk = p[k]
-                p_jk = pj * (pk / rem1)
-                rem2 = max(1.0 - pj - pk, 1e-9)
-                contrib = p_jk * (p / rem2)
-                contrib[j] = 0.0
-                contrib[k] = 0.0
-                p3 += contrib
+                p_jk = pj * (p[k] / rem1)
+                rem2 = max(1.0 - pj - p[k], 1e-9)
+                scale = p_jk / rem2
+                p3 += p * scale
+                p3[j] -= p[j] * scale
+                p3[k] -= p[k] * scale
 
-    quinella = np.clip(p + p2, 0.0, 1.0)
-    place = np.clip(p + p2 + p3, 0.0, 1.0)
-
-    res["pred_win_pct"] = (p * 100.0).round(2)
-    res["pred_quinella_pct"] = (quinella * 100.0).round(2)
-    res["pred_place_pct"] = (place * 100.0).round(2)
+    res["pred_win_pct"] = np.clip(p * 100.0, 0.0, 100.0).round(2)
+    res["pred_quinella_pct"] = np.clip((p + p2) * 100.0, 0.0, 100.0).round(2)
+    res["pred_place_pct"] = np.clip((p + p2 + p3) * 100.0, 0.0, 100.0).round(2)
     return res
+
+
+def _build_odds_lookup(odds_df: pd.DataFrame | None, key_col: str, val_col: str) -> dict[str, float]:
+    if odds_df is None or not isinstance(odds_df, pd.DataFrame) or odds_df.empty:
+        return {}
+    if key_col not in odds_df.columns or val_col not in odds_df.columns:
+        return {}
+    out = {}
+    for k, v in zip(odds_df[key_col].astype(str), pd.to_numeric(odds_df[val_col], errors="coerce")):
+        if pd.notna(v) and float(v) > 1.0:
+            out[k.strip()] = float(v)
+    return out
 
 
 def calculate_pair_probabilities(
@@ -53,87 +62,60 @@ def calculate_pair_probabilities(
     prob_col: str = "win_prob",
     pair_odds_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """
-    全組み合わせの馬連・ワイド的中確率と期待値(EV)を算出する。
-    pair_odds_df が無い場合は単勝オッズから市場勝率を逆算して理論オッズを補完する。
-    """
-    horses = df.reset_index(drop=True)
-    nums = horses["horse_num"].astype(int).to_numpy()
-    names = horses["horse_name"].astype(str).to_numpy()
-    p = np.clip(horses[prob_col].to_numpy(dtype=float), 1e-6, 1.0)
+    """馬連・ワイドの全組み合わせ的中率・オッズ・期待値（EV）を算出する。"""
+    p = np.clip(df[prob_col].to_numpy(dtype=float), 1e-6, 1.0)
     p = p / p.sum()
+    nums = df["horse_num"].astype(int).to_numpy()
+    names = df["horse_name"].astype(str).to_numpy()
+    odds_arr = np.clip(pd.to_numeric(df["win_odds"], errors="coerce").fillna(25.0).to_numpy(dtype=float), 1.05, 500.0)
+    n = len(nums)
 
-    mkt_raw = 0.80 / np.clip(horses["win_odds"].to_numpy(dtype=float), 1.1, 500.0)
-    q = mkt_raw / mkt_raw.sum()
-    n = len(p)
+    mkt_raw = 0.80 / odds_arr
+    mkt_p = mkt_raw / mkt_raw.sum()
 
-    umaren_map: dict[tuple[int, int], float] = {}
-    wide_map: dict[tuple[int, int], float] = {}
-    if pair_odds_df is not None and not pair_odds_df.empty:
-        for _, r in pair_odds_df.iterrows():
-            h1, h2 = int(r["horse_num_1"]), int(r["horse_num_2"])
-            key = (min(h1, h2), max(h1, h2))
-            if "umaren_odds" in pair_odds_df.columns and pd.notna(r.get("umaren_odds")):
-                umaren_map[key] = float(r["umaren_odds"])
-            if "wide_odds" in pair_odds_df.columns and pd.notna(r.get("wide_odds")):
-                wide_map[key] = float(r["wide_odds"])
-
-    wide_prob = np.zeros((n, n), dtype=float)
-    wide_mkt = np.zeros((n, n), dtype=float)
-    if n >= 3:
-        for a in range(n):
-            pa, qa = p[a], q[a]
-            ra1, rqa1 = max(1.0 - pa, 1e-9), max(1.0 - qa, 1e-9)
-            for b in range(n):
-                if b == a:
-                    continue
-                pb, qb = p[b], q[b]
-                p_ab = pa * (pb / ra1)
-                q_ab = qa * (qb / rqa1)
-                ra2, rqa2 = max(1.0 - pa - pb, 1e-9), max(1.0 - qa - qb, 1e-9)
-                for c in range(n):
-                    if c == a or c == b:
-                        continue
-                    prob_abc = p_ab * (p[c] / ra2)
-                    mkt_abc = q_ab * (q[c] / rqa2)
-                    i1, i2 = (a, b) if a < b else (b, a)
-                    wide_prob[i1, i2] += prob_abc
-                    wide_mkt[i1, i2] += mkt_abc
-                    i1, i2 = (a, c) if a < c else (c, a)
-                    wide_prob[i1, i2] += prob_abc
-                    wide_mkt[i1, i2] += mkt_abc
-                    i1, i2 = (b, c) if b < c else (c, b)
-                    wide_prob[i1, i2] += prob_abc
-                    wide_mkt[i1, i2] += mkt_abc
+    uma_lookup = _build_odds_lookup(pair_odds_df, "combination", "umaren_odds")
+    wide_lookup = _build_odds_lookup(pair_odds_df, "combination", "wide_odds")
 
     rows = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            h1, h2 = (nums[i], nums[j]) if nums[i] < nums[j] else (nums[j], nums[i])
-            nm1, nm2 = (names[i], names[j]) if nums[i] < nums[j] else (names[j], names[i])
-            key = (int(h1), int(h2))
+    for i, j in combinations(range(n), 2):
+        h1, h2 = (nums[i], nums[j]) if nums[i] < nums[j] else (nums[j], nums[i])
+        n1, n2 = (names[i], names[j]) if nums[i] < nums[j] else (names[j], names[i])
+        comb_key = f"{h1:02d}-{h2:02d}"
 
-            p_umaren = p[i] * (p[j] / max(1.0 - p[i], 1e-9)) + p[j] * (p[i] / max(1.0 - p[j], 1e-9))
-            q_umaren = q[i] * (q[j] / max(1.0 - q[i], 1e-9)) + q[j] * (q[i] / max(1.0 - q[j], 1e-9))
+        pi, pj = p[i], p[j]
+        q_uma = pi * (pj / max(1.0 - pi, 1e-9)) + pj * (pi / max(1.0 - pj, 1e-9))
 
-            p_wide = wide_prob[i, j] if n >= 3 else p_umaren
-            q_wide = wide_mkt[i, j] if n >= 3 else q_umaren
+        q_wide = q_uma
+        for k in range(n):
+            if k == i or k == j:
+                continue
+            pk = p[k]
+            q_wide += (
+                pi * (pk / max(1.0 - pi, 1e-9)) * (pj / max(1.0 - pi - pk, 1e-9))
+                + pj * (pk / max(1.0 - pj, 1e-9)) * (pi / max(1.0 - pj - pk, 1e-9))
+                + pk * (pi / max(1.0 - pk, 1e-9)) * (pj / max(1.0 - pk - pi, 1e-9))
+                + pk * (pj / max(1.0 - pk, 1e-9)) * (pi / max(1.0 - pk - pj, 1e-9))
+            )
+        q_uma = float(np.clip(q_uma, 1e-6, 0.98))
+        q_wide = float(np.clip(q_wide, q_uma, 0.99))
 
-            u_odds = umaren_map.get(key, float(np.clip(0.775 / max(q_umaren, 1e-5), 1.2, 999.9)))
-            w_odds = wide_map.get(key, float(np.clip(0.775 / max(q_wide, 1e-5), 1.1, 300.0)))
+        mi, mj = mkt_p[i], mkt_p[j]
+        m_uma = mi * (mj / max(1.0 - mi, 1e-9)) + mj * (mi / max(1.0 - mj, 1e-9))
+        uma_odds = uma_lookup.get(comb_key, float(np.clip(0.775 / max(m_uma, 1e-5), 1.3, 999.0)))
+        wide_odds = wide_lookup.get(comb_key, float(np.clip(0.775 / max(min(0.85, m_uma * 3.1), 1e-5), 1.1, 250.0)))
 
-            rows.append({
-                "horse_num_1": h1,
-                "horse_num_2": h2,
-                "組み合わせ": f"{h1:02d}-{h2:02d}",
-                "馬名ペア": f"{nm1} - {nm2}",
-                "馬連オッズ": round(u_odds, 1),
-                "馬連的中率(%)": round(p_umaren * 100.0, 3),
-                "馬連期待値(EV)": round(p_umaren * u_odds, 3),
-                "ワイドオッズ": round(w_odds, 1),
-                "ワイド的中率(%)": round(p_wide * 100.0, 3),
-                "ワイド期待値(EV)": round(p_wide * w_odds, 3),
-            })
+        rows.append({
+            "h1": int(h1),
+            "h2": int(h2),
+            "組み合わせ": comb_key,
+            "馬名ペア": f"{n1} - {n2}",
+            "馬連オッズ": round(uma_odds, 1),
+            "馬連的中率(%)": round(q_uma * 100.0, 2),
+            "馬連期待値(EV)": round(q_uma * uma_odds, 2),
+            "ワイドオッズ": round(wide_odds, 1),
+            "ワイド的中率(%)": round(q_wide * 100.0, 2),
+            "ワイド期待値(EV)": round(q_wide * wide_odds, 2),
+        })
 
     return pd.DataFrame(rows)
 
@@ -143,41 +125,40 @@ def calculate_exacta_probabilities(
     prob_col: str = "win_prob",
     exacta_odds_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """全順列の馬単的中確率と期待値(EV)を算出する。"""
-    horses = df.reset_index(drop=True)
-    nums = horses["horse_num"].astype(int).to_numpy()
-    names = horses["horse_name"].astype(str).to_numpy()
-    p = np.clip(horses[prob_col].to_numpy(dtype=float), 1e-6, 1.0)
+    """馬単の全順列的中率・オッズ・期待値（EV）を算出する。"""
+    p = np.clip(df[prob_col].to_numpy(dtype=float), 1e-6, 1.0)
     p = p / p.sum()
+    nums = df["horse_num"].astype(int).to_numpy()
+    names = df["horse_name"].astype(str).to_numpy()
+    odds_arr = np.clip(pd.to_numeric(df["win_odds"], errors="coerce").fillna(25.0).to_numpy(dtype=float), 1.05, 500.0)
+    n = len(nums)
 
-    mkt_raw = 0.80 / np.clip(horses["win_odds"].to_numpy(dtype=float), 1.1, 500.0)
-    q = mkt_raw / mkt_raw.sum()
-    n = len(p)
-
-    ex_map: dict[tuple[int, int], float] = {}
-    if exacta_odds_df is not None and not exacta_odds_df.empty:
-        for _, r in exacta_odds_df.iterrows():
-            if pd.notna(r.get("exacta_odds")):
-                ex_map[(int(r["horse_num_1"]), int(r["horse_num_2"]))] = float(r["exacta_odds"])
+    mkt_raw = 0.80 / odds_arr
+    mkt_p = mkt_raw / mkt_raw.sum()
+    ex_lookup = _build_odds_lookup(exacta_odds_df, "combination", "exacta_odds")
 
     rows = []
-    for i in range(n):
-        for j in range(n):
-            if i == j:
-                continue
-            h1, h2 = int(nums[i]), int(nums[j])
-            p_ex = p[i] * (p[j] / max(1.0 - p[i], 1e-9))
-            q_ex = q[i] * (q[j] / max(1.0 - q[i], 1e-9))
-            e_odds = ex_map.get((h1, h2), float(np.clip(0.75 / max(q_ex, 1e-5), 1.5, 1999.9)))
-            rows.append({
-                "horse_num_1": h1,
-                "horse_num_2": h2,
-                "組み合わせ": f"{h1:02d}→{h2:02d}",
-                "馬名順列": f"{names[i]} → {names[j]}",
-                "馬単オッズ": round(e_odds, 1),
-                "馬単的中率(%)": round(p_ex * 100.0, 3),
-                "馬単期待値(EV)": round(p_ex * e_odds, 3),
-            })
+    for i, j in permutations(range(n), 2):
+        h1, h2 = int(nums[i]), int(nums[j])
+        comb_key = f"{h1:02d}→{h2:02d}"
+        alt_key = f"{h1:02d}>{h2:02d}"
+
+        q_ex = float(np.clip(p[i] * (p[j] / max(1.0 - p[i], 1e-9)), 1e-6, 0.98))
+        m_ex = mkt_p[i] * (mkt_p[j] / max(1.0 - mkt_p[i], 1e-9))
+        ex_odds = ex_lookup.get(
+            comb_key,
+            ex_lookup.get(alt_key, float(np.clip(0.75 / max(m_ex, 1e-5), 1.5, 1999.0))),
+        )
+
+        rows.append({
+            "h1": h1,
+            "h2": h2,
+            "組み合わせ": comb_key,
+            "馬名順列": f"{names[i]} → {names[j]}",
+            "馬単オッズ": round(ex_odds, 1),
+            "馬単的中率(%)": round(q_ex * 100.0, 2),
+            "馬単期待値(EV)": round(q_ex * ex_odds, 2),
+        })
 
     return pd.DataFrame(rows)
 
@@ -187,76 +168,110 @@ def calculate_trio_probabilities(
     prob_col: str = "win_prob",
     trio_odds_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """全組み合わせの三連複的中確率と期待値(EV)を算出する。"""
-    horses = df.reset_index(drop=True)
-    nums = horses["horse_num"].astype(int).to_numpy()
-    names = horses["horse_name"].astype(str).to_numpy()
-    p = np.clip(horses[prob_col].to_numpy(dtype=float), 1e-6, 1.0)
+    """三連複の全組み合わせ的中率・オッズ・期待値（EV）を算出する。"""
+    p = np.clip(df[prob_col].to_numpy(dtype=float), 1e-6, 1.0)
     p = p / p.sum()
+    nums = df["horse_num"].astype(int).to_numpy()
+    names = df["horse_name"].astype(str).to_numpy()
+    odds_arr = np.clip(pd.to_numeric(df["win_odds"], errors="coerce").fillna(25.0).to_numpy(dtype=float), 1.05, 500.0)
+    n = len(nums)
 
-    mkt_raw = 0.80 / np.clip(horses["win_odds"].to_numpy(dtype=float), 1.1, 500.0)
-    q = mkt_raw / mkt_raw.sum()
-    n = len(p)
-
-    trio_map: dict[tuple[int, int, int], float] = {}
-    if trio_odds_df is not None and not trio_odds_df.empty:
-        for _, r in trio_odds_df.iterrows():
-            if pd.notna(r.get("trio_odds")):
-                k = tuple(sorted([int(r["horse_num_1"]), int(r["horse_num_2"]), int(r["horse_num_3"])]))
-                trio_map[k] = float(r["trio_odds"])
-
-    def _trio_prob(vec: np.ndarray, a: int, b: int, c: int) -> float:
-        tot = 0.0
-        for x, y, z in itertools.permutations((a, b, c)):
-            px, py, pz = vec[x], vec[y], vec[z]
-            tot += px * (py / max(1.0 - px, 1e-9)) * (pz / max(1.0 - px - py, 1e-9))
-        return tot
+    mkt_raw = 0.80 / odds_arr
+    mkt_p = mkt_raw / mkt_raw.sum()
+    trio_lookup = _build_odds_lookup(trio_odds_df, "combination", "trio_odds")
 
     rows = []
-    for i, j, k in itertools.combinations(range(n), 3):
-        ordered = sorted([(int(nums[i]), names[i]), (int(nums[j]), names[j]), (int(nums[k]), names[k])], key=lambda x: x[0])
-        h1, h2, h3 = ordered[0][0], ordered[1][0], ordered[2][0]
-        nm_str = f"{ordered[0][1]} - {ordered[1][1]} - {ordered[2][1]}"
+    for i, j, k in combinations(range(n), 3):
+        tri = sorted(
+            [
+                (int(nums[i]), names[i], p[i], mkt_p[i]),
+                (int(nums[j]), names[j], p[j], mkt_p[j]),
+                (int(nums[k]), names[k], p[k], mkt_p[k]),
+            ],
+            key=lambda x: x[0],
+        )
+        h1, h2, h3 = tri[0][0], tri[1][0], tri[2][0]
+        comb_key = f"{h1:02d}-{h2:02d}-{h3:02d}"
 
-        p_trio = _trio_prob(p, i, j, k)
-        q_trio = _trio_prob(q, i, j, k)
-        t_odds = trio_map.get((h1, h2, h3), float(np.clip(0.75 / max(q_trio, 1e-6), 2.0, 9999.9)))
+        ps = (tri[0][2], tri[1][2], tri[2][2])
+        q_trio = 0.0
+        for a, b, c in permutations(ps, 3):
+            q_trio += a * (b / max(1.0 - a, 1e-9)) * (c / max(1.0 - a - b, 1e-9))
+        q_trio = float(np.clip(q_trio, 1e-6, 0.98))
+
+        ms = (tri[0][3], tri[1][3], tri[2][3])
+        m_trio = 0.0
+        for a, b, c in permutations(ms, 3):
+            m_trio += a * (b / max(1.0 - a, 1e-9)) * (c / max(1.0 - a - b, 1e-9))
+
+        trio_odds = trio_lookup.get(comb_key, float(np.clip(0.75 / max(m_trio, 1e-6), 2.0, 5000.0)))
 
         rows.append({
-            "horse_num_1": h1,
-            "horse_num_2": h2,
-            "horse_num_3": h3,
-            "組み合わせ": f"{h1:02d}-{h2:02d}-{h3:02d}",
-            "馬名トリオ": nm_str,
-            "三連複オッズ": round(t_odds, 1),
-            "三連複的中率(%)": round(p_trio * 100.0, 3),
-            "三連複期待値(EV)": round(p_trio * t_odds, 3),
+            "h1": h1,
+            "h2": h2,
+            "h3": h3,
+            "組み合わせ": comb_key,
+            "馬名トリオ": f"{tri[0][1]} - {tri[1][1]} - {tri[2][1]}",
+            "三連複オッズ": round(trio_odds, 1),
+            "三連複的中率(%)": round(q_trio * 100.0, 2),
+            "三連複期待値(EV)": round(q_trio * trio_odds, 2),
         })
 
     return pd.DataFrame(rows)
 
 
-def _score_tickets(prob_pct: pd.Series, ev: pd.Series, style_mode: str) -> pd.Series:
-    """スタイルに応じた総合評価スコア（EV暴走を防ぐためEV上限キャップを適用）"""
-    p_s = np.clip(prob_pct.to_numpy(dtype=float), 0.01, 100.0)
-    ev_capped = np.clip(ev.to_numpy(dtype=float), 0.1, 3.2)
+def _select_trio_axis_and_followers(
+    horses_df: pd.DataFrame,
+    exclude_fav1: bool = False,
+    style_mode: str = "balanced",
+    max_axis_odds: float = 20.0,
+) -> tuple[list[int], list[int]]:
+    """
+    3連複の軸2頭・相手5頭を選定する。
+    ・軸2頭は的中率を最優先し、純粋に「3着内率（pred_place_pct）」の上位2頭（安全オッズ上限内）に固定。
+    ・期待値（EV）による妙味狙いは相手5頭（ヒモ）側で調整する。
+    """
+    df = horses_df.copy()
+    df["horse_num"] = df["horse_num"].astype(int)
+    df["win_odds"] = pd.to_numeric(df["win_odds"], errors="coerce").fillna(25.0)
+    df["popularity"] = df["win_odds"].rank(method="min", ascending=True).astype(int)
+    df["win_ev"] = (df["pred_win_pct"] / 100.0) * df["win_odds"]
+
+    pool = df.copy()
+    if exclude_fav1:
+        no_fav1 = pool[pool["popularity"] != 1]
+        if len(no_fav1) >= 2:
+            pool = no_fav1
+
+    axis_cap = 15.0 if style_mode == "solid" else (30.0 if style_mode == "upset" else float(max_axis_odds))
+    safe_pool = pool[pool["win_odds"] <= axis_cap].sort_values(
+        ["pred_place_pct", "pred_win_pct"], ascending=[False, False]
+    )
+    if len(safe_pool) < 2:
+        safe_pool = pool[pool["win_odds"] <= 50.0].sort_values(
+            ["pred_place_pct", "pred_win_pct"], ascending=[False, False]
+        )
+    if len(safe_pool) < 2:
+        safe_pool = pool.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False])
+
+    axis_nums = safe_pool["horse_num"].head(2).astype(int).tolist()
+
+    rem = df[~df["horse_num"].isin(axis_nums)].copy()
     if style_mode == "solid":
-        return pd.Series((p_s ** 1.15) * (ev_capped ** 0.45), index=prob_pct.index)
-    if style_mode == "upset":
-        return pd.Series((p_s ** 0.50) * (ev_capped ** 1.25), index=prob_pct.index)
-    return pd.Series((p_s ** 0.78) * (ev_capped ** 0.85), index=prob_pct.index)
+        rem = rem.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False])
+    elif style_mode == "upset":
+        ev_c = np.clip(rem["win_ev"].to_numpy(dtype=float), 0.3, 3.0)
+        pl_c = np.clip(rem["pred_place_pct"].to_numpy(dtype=float), 1.0, 95.0)
+        rem["_f_sc"] = (pl_c ** 0.65) * (ev_c ** 0.85)
+        rem = rem.sort_values("_f_sc", ascending=False)
+    else:
+        ev_c = np.clip(rem["win_ev"].to_numpy(dtype=float), 0.4, 2.5)
+        pl_c = np.clip(rem["pred_place_pct"].to_numpy(dtype=float), 1.0, 95.0)
+        rem["_f_sc"] = (pl_c ** 0.90) * (ev_c ** 0.35)
+        rem = rem.sort_values("_f_sc", ascending=False)
 
-
-def _pick_safe_axis1(pool_df: pd.DataFrame, max_odds: float = 30.0) -> int:
-    """
-    軸1頭目の安全選定：単勝 max_odds（初期30倍）以内 → 50倍以内 → 最上位の順で
-    AI勝率最上位の馬を軸1頭目に選ぶ（100倍超の大穴が軸1頭目になるのを防止）。
-    """
-    for cap in (max_odds, 50.0):
-        sub = pool_df[pool_df["win_odds"] <= cap]
-        if not sub.empty:
-            return int(sub.iloc[0]["horse_num"])
-    return int(pool_df.iloc[0]["horse_num"])
+    follower_nums = rem["horse_num"].head(5).astype(int).tolist()
+    return sorted(axis_nums), sorted(follower_nums)
 
 
 def build_budget_mode_tickets(
@@ -266,226 +281,148 @@ def build_budget_mode_tickets(
     trio_df: pd.DataFrame,
     exclude_fav1: bool = False,
     style_mode: str = "balanced",
+    max_axis_odds: float = 20.0,
 ) -> dict:
     """
-    300円 / 500円 / 2000円の各予算モード買い目を構築する。
-    ・超大穴（単勝30倍超）を軸1頭目にしない安全装置を搭載
-    ・軸2頭・相手5頭・BOX候補の馬番リストはすべて馬番昇順で返す
+    300円 / 500円 / 2000円モードの推奨買い目を一括構築する。
     """
-    h_df = horses_df.copy()
-    h_df["popularity"] = h_df["win_odds"].rank(method="min", ascending=True).astype(int)
-    h_df["win_ev"] = (h_df["pred_win_pct"] / 100.0) * h_df["win_odds"]
-    h_df = h_df.sort_values("pred_win_pct", ascending=False).reset_index(drop=True)
+    df_h = horses_df.copy()
+    df_h["horse_num"] = df_h["horse_num"].astype(int)
+    df_h["win_odds"] = pd.to_numeric(df_h["win_odds"], errors="coerce").fillna(25.0)
+    df_h["popularity"] = df_h["win_odds"].rank(method="min", ascending=True).astype(int)
+    df_h["win_ev"] = (df_h["pred_win_pct"] / 100.0) * df_h["win_odds"]
 
-    fav1_nums = set(h_df.loc[h_df["popularity"] == 1, "horse_num"].astype(int).tolist()) if exclude_fav1 else set()
-    pool_df = h_df[~h_df["horse_num"].astype(int).isin(fav1_nums)].reset_index(drop=True)
-    if len(pool_df) < 3:
-        pool_df = h_df.copy()
+    # --- 1. 500円モード：3連複 2頭軸5頭流し（5点） ---
+    axis2, foll5 = _select_trio_axis_and_followers(
+        df_h, exclude_fav1=exclude_fav1, style_mode=style_mode, max_axis_odds=max_axis_odds
+    )
+    ax_set = set(axis2)
+    fl_set = set(foll5)
 
-    # 1. 軸2頭（axis）と相手5頭（followers）の選定
-    axis1_odds_cap = 20.0 if style_mode == "solid" else (45.0 if style_mode == "upset" else 30.0)
-    axis1 = _pick_safe_axis1(pool_df, max_odds=axis1_odds_cap)
+    trio_rows = []
+    if not trio_df.empty and len(axis2) == 2:
+        for _, tr in trio_df.iterrows():
+            s = {int(tr["h1"]), int(tr["h2"]), int(tr["h3"])}
+            if ax_set.issubset(s):
+                third = next(iter(s - ax_set))
+                if third in fl_set:
+                    r_d = tr.to_dict()
+                    r_d["券種"] = "三連複"
+                    r_d["購入額(円)"] = 100
+                    r_d["想定払戻(円)"] = int(round(float(tr["三連複オッズ"]) * 100))
+                    trio_rows.append(r_d)
+    df_500 = pd.DataFrame(trio_rows)
+    if not df_500.empty:
+        df_500 = df_500.sort_values("組み合わせ").reset_index(drop=True)
+    cost_500 = int(df_500["購入額(円)"].sum()) if not df_500.empty else 0
 
-    rem_after_a1 = pool_df[pool_df["horse_num"].astype(int) != axis1].copy()
-    if style_mode == "solid":
-        cand_a2 = rem_after_a1[rem_after_a1["win_odds"] <= 25.0]
-        if cand_a2.empty:
-            cand_a2 = rem_after_a1
-        axis2 = int(cand_a2.iloc[0]["horse_num"])
-    elif style_mode == "upset":
-        cand_a2 = rem_after_a1.head(7).copy()
-        cand_a2["_a2_sc"] = _score_tickets(cand_a2["pred_place_pct"], cand_a2["win_ev"], "upset")
-        axis2 = int(cand_a2.sort_values("_a2_sc", ascending=False).iloc[0]["horse_num"])
-    else:
-        cand_a2 = rem_after_a1[rem_after_a1["win_odds"] <= 40.0].head(6).copy()
-        if cand_a2.empty:
-            cand_a2 = rem_after_a1.head(6).copy()
-        cand_a2["_a2_sc"] = _score_tickets(cand_a2["pred_place_pct"], cand_a2["win_ev"], "balanced")
-        axis2 = int(cand_a2.sort_values("_a2_sc", ascending=False).iloc[0]["horse_num"])
-
-    # 軸2頭（本命側）も馬番昇順で確定
-    axis_pair = sorted([axis1, axis2])
-    axis_set = set(axis_pair)
-
-    if not trio_df.empty:
-        t_with_ax = trio_df[
-            trio_df.apply(
-                lambda r: axis_set.issubset({int(r["horse_num_1"]), int(r["horse_num_2"]), int(r["horse_num_3"])}),
-                axis=1,
-            )
-        ].copy()
-        if exclude_fav1 and fav1_nums:
-            t_filtered = t_with_ax[
-                ~t_with_ax.apply(
-                    lambda r: bool(fav1_nums & ({int(r["horse_num_1"]), int(r["horse_num_2"]), int(r["horse_num_3"])} - axis_set)),
-                    axis=1,
-                )
-            ]
-            if len(t_filtered) >= 5:
-                t_with_ax = t_filtered
-
-        t_with_ax["_sc"] = _score_tickets(t_with_ax["三連複的中率(%)"], t_with_ax["三連複期待値(EV)"], style_mode)
-        t_picked = t_with_ax.sort_values("_sc", ascending=False).head(5).copy()
-
-        foll_nums = []
-        for _, r in t_picked.iterrows():
-            third = ({int(r["horse_num_1"]), int(r["horse_num_2"]), int(r["horse_num_3"])} - axis_set)
-            if third:
-                foll_nums.append(int(next(iter(third))))
-        followers = sorted(foll_nums)
-
-        t_picked["_sort_third"] = t_picked.apply(
-            lambda r: next(iter({int(r["horse_num_1"]), int(r["horse_num_2"]), int(r["horse_num_3"])} - axis_set)),
-            axis=1,
-        )
-        t_picked = t_picked.sort_values("_sort_third", ascending=True).drop(columns=["_sc", "_sort_third"]).reset_index(drop=True)
-        t_picked["券種"] = "三連複"
-        t_picked["購入額(円)"] = 100
-        t_picked["想定払戻(円)"] = (t_picked["三連複オッズ"] * 100).round().astype(int)
-    else:
-        followers = sorted(pool_df[~pool_df["horse_num"].astype(int).isin(axis_set)]["horse_num"].astype(int).head(5).tolist())
-        t_picked = pd.DataFrame(columns=["券種", "組み合わせ", "馬名トリオ", "三連複オッズ", "三連複的中率(%)", "三連複期待値(EV)", "購入額(円)", "想定払戻(円)"])
-
-    mode_500 = {
-        "axis": axis_pair,
-        "followers": followers,
-        "tickets_df": t_picked,
-        "total_cost": int(len(t_picked) * 100),
-    }
-
-    # 2. 300円モード（全券種から現実的かつ妙味のある厳選3点）
-    cand_rows = []
-    win_pool = pool_df[pool_df["win_odds"] <= (25.0 if style_mode == "solid" else 50.0)].head(6)
-    for _, r in win_pool.iterrows():
-        cand_rows.append({
-            "券種": "単勝",
-            "組み合わせ": f"{int(r['horse_num']):02d}",
-            "対象馬名": str(r["horse_name"]),
-            "オッズ": round(float(r["win_odds"]), 1),
-            "的中率(%)": round(float(r["pred_win_pct"]), 2),
-            "期待値(EV)": round(float(r["win_ev"]), 2),
-        })
-
-    top_set = set(pool_df["horse_num"].astype(int).head(7).tolist()) | axis_set
+    # --- 2. 300円モード：全券種から現実的＆妙味のある厳選3点 ---
+    cands = []
+    for _, r in df_h.iterrows():
+        if exclude_fav1 and int(r["popularity"]) == 1:
+            continue
+        prob = float(r["pred_win_pct"])
+        ev = float(r["win_ev"])
+        odds = float(r["win_odds"])
+        if prob >= 5.0 and odds <= 40.0:
+            cands.append({
+                "券種": "単勝",
+                "組み合わせ": f"{int(r['horse_num']):02d}",
+                "対象馬名": str(r["horse_name"]),
+                "オッズ": round(odds, 1),
+                "的中率(%)": round(prob, 2),
+                "期待値(EV)": round(ev, 2),
+                "購入額(円)": 100,
+                "想定払戻(円)": int(round(odds * 100)),
+            })
 
     if not pairs_df.empty:
-        p_sub = pairs_df[
-            pairs_df["horse_num_1"].astype(int).isin(top_set) & pairs_df["horse_num_2"].astype(int).isin(top_set)
-        ].copy()
-        for _, r in p_sub.iterrows():
-            if float(r["馬連的中率(%)"]) >= 1.5 and float(r["馬連オッズ"]) <= 120.0:
-                cand_rows.append({
+        for _, r in pairs_df.iterrows():
+            if float(r["馬連的中率(%)"]) >= 3.0 and float(r["馬連オッズ"]) <= 60.0:
+                cands.append({
                     "券種": "馬連",
                     "組み合わせ": str(r["組み合わせ"]),
                     "対象馬名": str(r["馬名ペア"]),
-                    "オッズ": round(float(r["馬連オッズ"]), 1),
-                    "的中率(%)": round(float(r["馬連的中率(%)"]), 2),
-                    "期待値(EV)": round(float(r["馬連期待値(EV)"]), 2),
+                    "オッズ": float(r["馬連オッズ"]),
+                    "的中率(%)": float(r["馬連的中率(%)"]),
+                    "期待値(EV)": float(r["馬連期待値(EV)"]),
+                    "購入額(円)": 100,
+                    "想定払戻(円)": int(round(float(r["馬連オッズ"]) * 100)),
                 })
-            if float(r["ワイド的中率(%)"]) >= 5.0 and float(r["ワイドオッズ"]) <= 60.0:
-                cand_rows.append({
+            if float(r["ワイド的中率(%)"]) >= 12.0 and float(r["ワイドオッズ"]) <= 30.0:
+                cands.append({
                     "券種": "ワイド",
                     "組み合わせ": str(r["組み合わせ"]),
                     "対象馬名": str(r["馬名ペア"]),
-                    "オッズ": round(float(r["ワイドオッズ"]), 1),
-                    "的中率(%)": round(float(r["ワイド的中率(%)"]), 2),
-                    "期待値(EV)": round(float(r["ワイド期待値(EV)"]), 2),
+                    "オッズ": float(r["ワイドオッズ"]),
+                    "的中率(%)": float(r["ワイド的中率(%)"]),
+                    "期待値(EV)": float(r["ワイド期待値(EV)"]),
+                    "購入額(円)": 100,
+                    "想定払戻(円)": int(round(float(r["ワイドオッズ"]) * 100)),
                 })
 
-    if not t_picked.empty:
-        for _, r in t_picked.head(3).iterrows():
-            if float(r["三連複的中率(%)"]) >= 0.8:
-                cand_rows.append({
-                    "券種": "三連複",
-                    "組み合わせ": str(r["組み合わせ"]),
-                    "対象馬名": str(r["馬名トリオ"]),
-                    "オッズ": round(float(r["三連複オッズ"]), 1),
-                    "的中率(%)": round(float(r["三連複的中率(%)"]), 2),
-                    "期待値(EV)": round(float(r["三連複期待値(EV)"]), 2),
-                })
-
-    if cand_rows:
-        df_cands = pd.DataFrame(cand_rows)
-        df_cands["_sc"] = _score_tickets(df_cands["的中率(%)"], df_cands["期待値(EV)"], style_mode)
-        df_cands = df_cands.sort_values("_sc", ascending=False).reset_index(drop=True)
-
-        picked_300 = []
-        type_cnt: dict[str, int] = {}
-        used_combo = set()
-        for _, r in df_cands.iterrows():
-            tp = str(r["券種"])
-            cb = str(r["組み合わせ"])
-            if type_cnt.get(tp, 0) >= 2 or (tp, cb) in used_combo:
-                continue
-            picked_300.append(r)
-            type_cnt[tp] = type_cnt.get(tp, 0) + 1
-            used_combo.add((tp, cb))
-            if len(picked_300) >= 3:
-                break
-        df_300 = pd.DataFrame(picked_300).drop(columns=["_sc"], errors="ignore").reset_index(drop=True)
+    df_cands = pd.DataFrame(cands)
+    if not df_cands.empty:
+        ev_c = np.clip(df_cands["期待値(EV)"].to_numpy(dtype=float), 0.3, 3.0)
+        pr_c = np.clip(df_cands["的中率(%)"].to_numpy(dtype=float), 1.0, 90.0)
+        if style_mode == "solid":
+            df_cands["_sc"] = (pr_c ** 1.0) * (ev_c ** 0.35)
+        elif style_mode == "upset":
+            df_cands["_sc"] = (pr_c ** 0.45) * (ev_c ** 1.1)
+        else:
+            df_cands["_sc"] = (pr_c ** 0.75) * (ev_c ** 0.65)
+        df_300 = df_cands.sort_values("_sc", ascending=False).head(3).drop(columns=["_sc"]).reset_index(drop=True)
     else:
-        df_300 = pd.DataFrame(columns=["券種", "組み合わせ", "対象馬名", "オッズ", "的中率(%)", "期待値(EV)"])
+        df_300 = pd.DataFrame(columns=["券種", "組み合わせ", "対象馬名", "オッズ", "的中率(%)", "期待値(EV)", "購入額(円)", "想定払戻(円)"])
+    cost_300 = int(df_300["購入額(円)"].sum()) if not df_300.empty else 0
 
-    df_300["購入額(円)"] = 100
-    df_300["想定払戻(円)"] = (df_300["オッズ"] * 100).round().astype(int) if not df_300.empty else pd.Series(dtype=int)
-
-    mode_300 = {
-        "tickets_df": df_300,
-        "total_cost": int(len(df_300) * 100),
-    }
-
-    # 3. 2000円モード（3連複2頭軸5頭流し 500円 ＋ 馬単4頭BOX 1200円 ＋ ワイド3頭BOX 300円）
-    box_pool = pool_df.copy()
-    if style_mode == "solid":
-        box_pool = box_pool[box_pool["win_odds"] <= 30.0]
-        if len(box_pool) < 4:
-            box_pool = pool_df.copy()
-
-    box_pool["_bx_sc"] = _score_tickets(box_pool["pred_quinella_pct"], box_pool["win_ev"], style_mode)
-    others_for_box = box_pool[~box_pool["horse_num"].astype(int).isin(axis_set)].sort_values("_bx_sc", ascending=False)
-    ex_box_raw = list(axis_pair) + others_for_box["horse_num"].astype(int).head(2).tolist()
-    exacta_box = sorted(list(dict.fromkeys(ex_box_raw))[:4])
-
-    wide_box_raw = list(axis_pair) + others_for_box["horse_num"].astype(int).head(1).tolist()
-    wide_box = sorted(list(dict.fromkeys(wide_box_raw))[:3])
+    # --- 3. 2000円モード：3連複5点(500円) + 馬単4頭BOX(1200円) + ワイド3頭BOX(300円) ---
+    box_pool = df_h.copy()
+    if exclude_fav1:
+        nf = box_pool[box_pool["popularity"] != 1]
+        if len(nf) >= 4:
+            box_pool = nf
+    box_sorted = box_pool.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False])
+    exacta_box = sorted(box_sorted["horse_num"].head(4).astype(int).tolist())
+    wide_box = sorted(box_sorted["horse_num"].head(3).astype(int).tolist())
 
     ex_set = set(exacta_box)
-    if not exacta_df.empty and len(exacta_box) >= 2:
-        df_ex_2000 = exacta_df[
-            exacta_df["horse_num_1"].astype(int).isin(ex_set) & exacta_df["horse_num_2"].astype(int).isin(ex_set)
-        ].sort_values(["horse_num_1", "horse_num_2"]).reset_index(drop=True)
-        df_ex_2000["券種"] = "馬単"
+    df_ex_2000 = exacta_df[exacta_df["h1"].isin(ex_set) & exacta_df["h2"].isin(ex_set)].copy() if not exacta_df.empty else pd.DataFrame()
+    if not df_ex_2000.empty:
         df_ex_2000["購入額(円)"] = 100
         df_ex_2000["想定払戻(円)"] = (df_ex_2000["馬単オッズ"] * 100).round().astype(int)
-    else:
-        df_ex_2000 = pd.DataFrame(columns=["券種", "組み合わせ", "馬名順列", "馬単オッズ", "馬単的中率(%)", "馬単期待値(EV)", "購入額(円)", "想定払戻(円)"])
+        df_ex_2000 = df_ex_2000.sort_values("組み合わせ").reset_index(drop=True)
 
     wd_set = set(wide_box)
-    if not pairs_df.empty and len(wide_box) >= 2:
-        df_wd_2000 = pairs_df[
-            pairs_df["horse_num_1"].astype(int).isin(wd_set) & pairs_df["horse_num_2"].astype(int).isin(wd_set)
-        ].sort_values(["horse_num_1", "horse_num_2"]).reset_index(drop=True)
-        df_wd_2000["券種"] = "ワイド"
+    df_wd_2000 = pairs_df[pairs_df["h1"].isin(wd_set) & pairs_df["h2"].isin(wd_set)].copy() if not pairs_df.empty else pd.DataFrame()
+    if not df_wd_2000.empty:
         df_wd_2000["購入額(円)"] = 100
         df_wd_2000["想定払戻(円)"] = (df_wd_2000["ワイドオッズ"] * 100).round().astype(int)
-    else:
-        df_wd_2000 = pd.DataFrame(columns=["券種", "組み合わせ", "馬名ペア", "ワイドオッズ", "ワイド的中率(%)", "ワイド期待値(EV)", "購入額(円)", "想定払戻(円)"])
+        df_wd_2000 = df_wd_2000.sort_values("組み合わせ").reset_index(drop=True)
 
-    mode_2000 = {
-        "trio_axis": axis_pair,
-        "trio_followers": followers,
-        "exacta_box": exacta_box,
-        "wide_box": wide_box,
-        "trio_df": t_picked.copy(),
-        "exacta_df": df_ex_2000,
-        "wide_df": df_wd_2000,
-        "total_cost": int((len(t_picked) + len(df_ex_2000) + len(df_wd_2000)) * 100),
-    }
+    cost_2000 = cost_500 + (len(df_ex_2000) * 100) + (len(df_wd_2000) * 100)
 
     return {
-        "mode_300": mode_300,
-        "mode_500": mode_500,
-        "mode_2000": mode_2000,
+        "mode_300": {
+            "tickets_df": df_300,
+            "total_cost": cost_300,
+        },
+        "mode_500": {
+            "axis": axis2,
+            "followers": foll5,
+            "tickets_df": df_500,
+            "total_cost": cost_500,
+        },
+        "mode_2000": {
+            "trio_axis": axis2,
+            "trio_followers": foll5,
+            "exacta_box": exacta_box,
+            "wide_box": wide_box,
+            "trio_df": df_500,
+            "exacta_df": df_ex_2000,
+            "wide_df": df_wd_2000,
+            "total_cost": cost_2000,
+        },
     }
 
 
@@ -495,54 +432,41 @@ def build_trio_strategies(
     ev_threshold: float = 1.15,
     min_prob_pct: float = 0.4,
     max_single_tickets: int = 10,
-    max_followers: int = 7,
+    max_followers: int = 6,
     exclude_fav1: bool = False,
 ) -> dict:
-    """三連複の自動フォーメーション（1列目・2列目・3列目すべて馬番昇順）と単品買い目を構築する。"""
-    h_df = horses_df.copy()
-    h_df["popularity"] = h_df["win_odds"].rank(method="min", ascending=True).astype(int)
-    h_df = h_df.sort_values("pred_win_pct", ascending=False).reset_index(drop=True)
+    """詳細タブ用の三連複自動フォーメーションを構築する。"""
+    df_h = horses_df.copy()
+    df_h["horse_num"] = df_h["horse_num"].astype(int)
+    df_h["win_odds"] = pd.to_numeric(df_h["win_odds"], errors="coerce").fillna(25.0)
+    df_h["popularity"] = df_h["win_odds"].rank(method="min", ascending=True).astype(int)
 
-    fav1_nums = set(h_df.loc[h_df["popularity"] == 1, "horse_num"].astype(int).tolist()) if exclude_fav1 else set()
-    pool = h_df[~h_df["horse_num"].astype(int).isin(fav1_nums)].reset_index(drop=True)
-    if len(pool) < 4:
-        pool = h_df.copy()
+    pool = df_h.copy()
+    if exclude_fav1:
+        nf = pool[pool["popularity"] != 1]
+        if len(nf) >= 3:
+            pool = nf
 
-    safe_pool = pool[pool["win_odds"] <= 30.0]
-    if len(safe_pool) < 2:
-        safe_pool = pool
-    col1 = sorted(safe_pool["horse_num"].astype(int).head(2).tolist())
-    col2 = sorted(pool["horse_num"].astype(int).head(4).tolist())
-    col3 = sorted(pool["horse_num"].astype(int).head(max(5, min(max_followers + 1, len(pool)))).tolist())
+    ordered = pool.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False])["horse_num"].astype(int).tolist()
+    col1 = sorted(ordered[:1])
+    col2 = sorted(ordered[1:4])
+    col3 = sorted(ordered[1 : min(len(ordered), 1 + max_followers)])
 
-    valid_keys = set()
-    for a in col1:
-        for b in col2:
-            for c in col3:
-                if len({a, b, c}) == 3:
-                    valid_keys.add(tuple(sorted([a, b, c])))
+    s1, s2, s3 = set(col1), set(col2), set(col3)
+    form_rows = []
+    if not trio_df.empty and s1 and s2 and s3:
+        for _, r in trio_df.iterrows():
+            hs = {int(r["h1"]), int(r["h2"]), int(r["h3"])}
+            if not (hs & s1):
+                continue
+            rem2 = hs - s1
+            if any((a in s2 and b in s3) or (b in s2 and a in s3) for a, b in [tuple(rem2)]) if len(rem2) == 2 else False:
+                if float(r["三連複的中率(%)"]) >= min_prob_pct:
+                    form_rows.append(r.to_dict())
 
-    if not trio_df.empty and valid_keys:
-        form_df = trio_df[
-            trio_df.apply(
-                lambda r: (int(r["horse_num_1"]), int(r["horse_num_2"]), int(r["horse_num_3"])) in valid_keys,
-                axis=1,
-            )
-        ].copy()
-        form_df = form_df[form_df["三連複的中率(%)"] >= min_prob_pct].sort_values(
-            ["horse_num_1", "horse_num_2", "horse_num_3"]
-        ).reset_index(drop=True)
-    else:
-        form_df = pd.DataFrame(columns=["組み合わせ", "馬名トリオ", "三連複オッズ", "三連複的中率(%)", "三連複期待値(EV)"])
-
-    single_df = (
-        trio_df[(trio_df["三連複期待値(EV)"] >= ev_threshold) & (trio_df["三連複的中率(%)"] >= min_prob_pct)]
-        .sort_values("三連複期待値(EV)", ascending=False)
-        .head(max_single_tickets)
-        .reset_index(drop=True)
-        if not trio_df.empty
-        else form_df.copy()
-    )
+    form_df = pd.DataFrame(form_rows)
+    if not form_df.empty:
+        form_df = form_df.sort_values("三連複期待値(EV)", ascending=False).head(max_single_tickets).reset_index(drop=True)
 
     return {
         "formation": {
@@ -550,6 +474,5 @@ def build_trio_strategies(
             "col2": col2,
             "col3": col3,
             "tickets_df": form_df,
-        },
-        "single": single_df,
+        }
     }

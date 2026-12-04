@@ -182,15 +182,22 @@ div[data-testid="stDeployButton"] { display: none; }
     font-size: 1.45rem !important; font-weight: 800 !important; letter-spacing: 0.04em !important;
 }
 
-/* 出走表直下の隠しトリガーボタン行を視覚的にゼロ高さにする */
-.hidden-horse-triggers + div[data-testid="stHorizontalBlock"] {
-    height: 0px !important;
+/* 隠しトリガー行（画面外オフスクリーン配置で完全に視覚から除外） */
+div[data-testid="stElementContainer"]:has(.hidden-horse-anchor),
+div[data-testid="stElementContainer"]:has(.hidden-horse-anchor) + div[data-testid="stHorizontalBlock"],
+div[data-testid="stElementContainer"]:has(.hidden-horse-anchor) + div[data-testid="stElementContainer"],
+div[data-testid="stHorizontalBlock"]:has(button[key*="frag_pick_h_"]) {
+    position: fixed !important;
+    left: -9999px !important;
+    top: -9999px !important;
+    width: 1px !important;
+    height: 1px !important;
     min-height: 0px !important;
     overflow: hidden !important;
-    margin: 0 !important;
-    padding: 0 !important;
     opacity: 0 !important;
     pointer-events: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
 }
 
 .shutuba-wrapper {
@@ -234,10 +241,11 @@ div[data-testid="stDeployButton"] { display: none; }
 .horse-link:hover { text-decoration: underline !important; color: #1e40af !important; }
 .jockey-sub { font-size: 0.74rem; color: #64748b; margin-top: 2px; }
 
-.sig-axis { background-color: #dc2626; color: #ffffff; font-weight: 800; font-size: 0.74rem; padding: 3px 10px; border-radius: 5px; display: inline-block; white-space: nowrap; }
-.sig-value { background-color: #fff7ed; color: #c2410c; border: 1px solid #f97316; font-weight: 800; font-size: 0.74rem; padding: 2px 8px; border-radius: 5px; display: inline-block; white-space: nowrap; }
-.sig-himo { background-color: #ffffff; color: #2563eb; border: 1px solid #93c5fd; font-weight: 700; font-size: 0.74rem; padding: 2px 8px; border-radius: 5px; display: inline-block; white-space: nowrap; }
-.sig-wait { background-color: #f8fafc; color: #64748b; border: 1px solid #cbd5e1; font-weight: 600; font-size: 0.74rem; padding: 2px 8px; border-radius: 5px; display: inline-block; white-space: nowrap; }
+/* 4段階塗りつぶしシグナルバッジ（軸 → 複勝圏 → 紐候補 → 様子見） */
+.sig-axis { background-color: #dc2626; color: #ffffff; font-weight: 800; font-size: 0.74rem; padding: 3px 10px; border-radius: 5px; display: inline-block; white-space: nowrap; min-width: 56px; text-align: center; }
+.sig-place { background-color: #f97316; color: #ffffff; font-weight: 800; font-size: 0.74rem; padding: 3px 10px; border-radius: 5px; display: inline-block; white-space: nowrap; min-width: 56px; text-align: center; }
+.sig-himo { background-color: #2563eb; color: #ffffff; font-weight: 800; font-size: 0.74rem; padding: 3px 10px; border-radius: 5px; display: inline-block; white-space: nowrap; min-width: 56px; text-align: center; }
+.sig-wait { background-color: #64748b; color: #ffffff; font-weight: 700; font-size: 0.74rem; padding: 3px 10px; border-radius: 5px; display: inline-block; white-space: nowrap; min-width: 56px; text-align: center; }
 
 .conf-s { color: #dc2626; font-weight: 900; font-size: 1.02rem; }
 .conf-a { color: #dc2626; font-weight: 800; font-size: 0.98rem; }
@@ -294,7 +302,7 @@ def load_tuned_strategy(cfg_mtime: float) -> dict:
     default_cfg = {
         "ai_weight": 0.75,
         "place_blend": 0.50,
-        "max_axis_odds": 25.0,
+        "max_axis_odds": 20.0,
         "ev_threshold": 1.15,
         "is_tuned": False,
     }
@@ -306,7 +314,7 @@ def load_tuned_strategy(cfg_mtime: float) -> dict:
         return {
             "ai_weight": float(raw.get("ai_weight", 0.75)),
             "place_blend": float(raw.get("place_blend", 0.50)),
-            "max_axis_odds": float(raw.get("max_axis_odds", 25.0)),
+            "max_axis_odds": float(raw.get("max_axis_odds", 20.0)),
             "ev_threshold": float(raw.get("ev_threshold", 1.15)),
             "is_tuned": True,
         }
@@ -429,25 +437,6 @@ def _detect_banner_grade_style(race_title: str, is_hurdle: bool = False) -> tupl
     if re.search(r"[\(（\[]\s*L\s*[\)）\]]|オープン|ステークス|S$", t.strip()):
         return "race-banner race-banner-listed", ""
     return "race-banner", ""
-
-
-def select_safe_axis_horse_num(df_sorted: pd.DataFrame, exclude_fav1: bool, max_axis_odds: float = 25.0) -> int | None:
-    """
-    単勝50倍超などの超大穴を軸にしない安全装置。
-    単勝 max_axis_odds 以内 → なければ50倍以内 → なければ最上位からAI最上位の1頭を軸として選ぶ。
-    """
-    pool = df_sorted.copy()
-    if exclude_fav1:
-        no_fav1 = pool[pool["popularity"] != 1]
-        if not no_fav1.empty:
-            pool = no_fav1
-
-    for cap in (max_axis_odds, 50.0):
-        cand = pool[pool["win_odds"] <= cap]
-        if not cand.empty:
-            return int(cand.iloc[0]["horse_num"])
-
-    return int(pool.iloc[0]["horse_num"]) if not pool.empty else None
 
 
 model_path = "models/keiba_lgbm.pkl"
@@ -607,6 +596,7 @@ budget_modes = build_budget_mode_tickets(
     trio_df=trio_df,
     exclude_fav1=exclude_fav1,
     style_mode=selected_style_mode,
+    max_axis_odds=float(tuned_cfg.get("max_axis_odds", 20.0)),
 )
 
 # 200円モード（期待値×的中率バランス最上位の厳選2点）を生成
@@ -636,32 +626,52 @@ trio_strategies = build_trio_strategies(
 race_df["popularity"] = race_df["win_odds"].rank(method="min", ascending=True).astype(int)
 race_df["単勝期待値(EV)"] = (race_df["pred_win_pct"] / 100.0) * race_df["win_odds"]
 
-p_mean = race_df["pred_win_pct"].mean()
-p_std = max(race_df["pred_win_pct"].std(), 1e-6)
-race_df["ability_score"] = np.clip(50.0 + ((race_df["pred_win_pct"] - p_mean) / p_std) * 8.5, 35.0, 78.0).round(1)
+p_mean = race_df["pred_place_pct"].mean()
+p_std = max(race_df["pred_place_pct"].std(), 1e-6)
+race_df["ability_score"] = np.clip(50.0 + ((race_df["pred_place_pct"] - p_mean) / p_std) * 8.5, 35.0, 78.0).round(1)
 
-race_df = race_df.sort_values("pred_win_pct", ascending=False).reset_index(drop=True)
+# 買い目（500円・2000円モードの軸2頭＆相手5頭）と出走表の並び・印・シグナルを完全一致させる
+m500_ref = budget_modes["mode_500"]
+score_map = dict(
+    zip(
+        race_df["horse_num"].astype(int),
+        zip(race_df["pred_place_pct"].astype(float), race_df["pred_win_pct"].astype(float)),
+    )
+)
+axis_ordered = sorted([int(h) for h in m500_ref.get("axis", [])], key=lambda h: score_map.get(h, (0.0, 0.0)), reverse=True)
+foll_ordered = sorted([int(h) for h in m500_ref.get("followers", [])], key=lambda h: score_map.get(h, (0.0, 0.0)), reverse=True)
+used_nums = set(axis_ordered) | set(foll_ordered)
+rest_ordered = sorted(
+    [int(h) for h in race_df["horse_num"].astype(int).tolist() if int(h) not in used_nums],
+    key=lambda h: score_map.get(h, (0.0, 0.0)),
+    reverse=True,
+)
+display_order = axis_ordered + foll_ordered + rest_ordered
+order_rank_map = {h: idx for idx, h in enumerate(display_order)}
+
+race_df["_disp_ord"] = race_df["horse_num"].astype(int).map(order_rank_map)
+race_df = race_df.sort_values("_disp_ord", ascending=True).drop(columns=["_disp_ord"]).reset_index(drop=True)
 race_df["ai_rank"] = np.arange(1, len(race_df) + 1)
 
-marks = ["◎", "○", "▲", "△", "☆"]
-race_df["印"] = [marks[i] if i < len(marks) else "--" for i in range(len(race_df))]
+mark_map: dict[int, str] = {}
+for idx_a, h_a in enumerate(axis_ordered[:2]):
+    mark_map[h_a] = ["◎", "○"][idx_a]
+for idx_f, h_f in enumerate(foll_ordered[:3]):
+    if h_f not in mark_map:
+        mark_map[h_f] = ["▲", "△", "☆"][idx_f]
+race_df["印"] = race_df["horse_num"].astype(int).map(lambda h: mark_map.get(h, "--"))
 
-# 安全装置付きの軸馬1頭を決定
-max_ax_odds_cfg = float(tuned_cfg.get("max_axis_odds", 25.0))
-safe_axis_horse_num = select_safe_axis_horse_num(race_df, exclude_fav1=exclude_fav1, max_axis_odds=max_ax_odds_cfg)
 
-
-def get_signal_and_conf(row, axis_h_num: int | None) -> tuple[str, str]:
+def get_signal_and_conf(row) -> tuple[str, str]:
     rank = int(row["ai_rank"])
-    h_num = int(row["horse_num"])
-    ev = float(row["単勝期待値(EV)"])
     win_p = float(row["pred_win_pct"])
 
-    if axis_h_num is not None and h_num == axis_h_num:
+    # 上から綺麗に階段状（軸 → 複勝圏 → 紐候補 → 様子見）に並ぶ4段階シグナル
+    if rank == 1:
         sig = '<span class="sig-axis">軸</span>'
-    elif ev >= ev_threshold and win_p >= 4.0:
-        sig = '<span class="sig-value">穴注目</span>'
-    elif rank <= 6 or float(row["pred_place_pct"]) >= 25.0:
+    elif rank in (2, 3):
+        sig = '<span class="sig-place">複勝圏</span>'
+    elif rank in (4, 5, 6):
         sig = '<span class="sig-himo">紐候補</span>'
     else:
         sig = '<span class="sig-wait">様子見</span>'
@@ -679,7 +689,7 @@ def get_signal_and_conf(row, axis_h_num: int | None) -> tuple[str, str]:
 
 sigs, confs = [], []
 for _, r in race_df.iterrows():
-    s_html, c_html = get_signal_and_conf(r, safe_axis_horse_num)
+    s_html, c_html = get_signal_and_conf(r)
     sigs.append(s_html)
     confs.append(c_html)
 race_df["signal_html"] = sigs
@@ -1203,13 +1213,13 @@ with tab_main:
                 args=(quick_key, quick_opts[0]),
             )
 
-        # 出走表内の馬名リンククリックをリロードなしでフラグメントへ伝えるゼロ高さボタン群
-        st.markdown('<div class="hidden-horse-triggers"></div>', unsafe_allow_html=True)
+        # オフスクリーン配置の隠しトリガーボタン群（CSS＋JS両方で完全に非表示）
+        st.markdown('<span class="hidden-horse-anchor"></span>', unsafe_allow_html=True)
         trig_cols = st.columns(max(1, len(df_view)))
         for idx_t, (_, r_t) in enumerate(df_view.iterrows()):
             u_t = int(r_t["horse_num"])
             with trig_cols[idx_t]:
-                if st.button(f"__PICK_H_{u_t}__", key=f"frag_pick_h_{rid_str}_{u_t}"):
+                if st.button(f"PICK_H_{u_t}", key=f"frag_pick_h_{rid_str}_{u_t}"):
                     st.session_state["selected_detail_horse"] = u_t
                     sel_detail_h = u_t
 
@@ -1294,13 +1304,33 @@ with tab_main:
         else:
             st.markdown(shutuba_html, unsafe_allow_html=True)
 
-        # リロードなしでテーブル内の馬名クリックを拾うJSブリッジ
+        # 隠しボタン行を確実に非表示化しつつ、馬名クリックをリロードなしで転送するJSブリッジ
         components.html(
             """
             <script>
             (function() {
                 try {
                     const doc = window.parent.document;
+                    const hidePickRow = () => {
+                        const btns = doc.querySelectorAll('button');
+                        for (const b of btns) {
+                            const txt = (b.innerText || '').trim();
+                            if (txt.startsWith('PICK_H_')) {
+                                const row = b.closest('div[data-testid="stHorizontalBlock"]');
+                                if (row) {
+                                    row.style.position = 'fixed';
+                                    row.style.left = '-9999px';
+                                    row.style.top = '-9999px';
+                                    row.style.height = '0px';
+                                    row.style.overflow = 'hidden';
+                                    row.style.opacity = '0';
+                                }
+                            }
+                        }
+                    };
+                    hidePickRow();
+                    setTimeout(hidePickRow, 150);
+
                     if (!doc.__kazuyanHorseClickBound) {
                         doc.__kazuyanHorseClickBound = true;
                         doc.addEventListener('click', function(e) {
@@ -1309,7 +1339,7 @@ with tab_main:
                             e.preventDefault();
                             e.stopPropagation();
                             const hNum = link.getAttribute('data-horse');
-                            const targetLabel = '__PICK_H_' + hNum + '__';
+                            const targetLabel = 'PICK_H_' + hNum;
                             const buttons = doc.querySelectorAll('button');
                             for (const btn of buttons) {
                                 if (btn.innerText && btn.innerText.trim() === targetLabel) {
@@ -1674,9 +1704,9 @@ with tab_help:
         '<table class="help-table">'
         '<thead><tr><th>設定項目</th><th>内容と効果</th></tr></thead>'
         '<tbody>'
-        '<tr><td><strong>標準バランス（初期設定）</strong></td><td>3着内モデルと単勝モデルを組み合わせ、単勝25倍以内の実力軸から期待値の高い中穴を絡める王道スタイルです。</td></tr>'
-        '<tr><td><strong>堅実重視（的中率優先）</strong></td><td>軸2頭・BOX候補ともにAI実力上位馬に限定し、的中率の重みを強めて現実的な決着を狙います。</td></tr>'
-        '<tr><td><strong>穴狙い特化（高配当EV優先）</strong></td><td>的中率よりも期待値（EV）の大きさを優先して高配当を狙います。</td></tr>'
+        '<tr><td><strong>標準バランス（初期設定）</strong></td><td>3着内モデルと単勝モデルを組み合わせ、3着内率トップ2の安定軸から期待値の高い相手を絡める王道スタイルです。</td></tr>'
+        '<tr><td><strong>堅実重視（的中率優先）</strong></td><td>軸2頭・相手ともに3着内率上位馬に限定し、的中率を最優先します。</td></tr>'
+        '<tr><td><strong>穴狙い特化（高配当EV優先）</strong></td><td>相手候補で期待値（EV）の大きさを優先して高配当を狙います。</td></tr>'
         '<tr><td><strong>AI独自度＆バックテスト自動最適化</strong></td><td>08_backtest_and_tune.py を実行すると、未知レースの実績照合結果から最適なAI独自度・3着内モデル比重・軸オッズ上限が自動適用されます。</td></tr>'
         '</tbody>'
         '</table>'
