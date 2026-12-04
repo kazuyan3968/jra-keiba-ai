@@ -1,35 +1,35 @@
 {
-  "ai_weight": 0.8,
-  "place_blend": 0.35,
+  "ai_weight": 0.75,
+  "place_blend": 0.65,
   "max_axis_odds": 15.0,
   "ev_threshold": 1.05,
   "backtest_summary": {
-    "ai_weight": 0.8,
-    "place_blend": 0.35,
+    "ai_weight": 0.75,
+    "place_blend": 0.65,
     "max_axis_odds": 15.0,
     "ev_threshold": 1.05,
     "n_races": 846,
-    "axis_place_rate": 52.4,
+    "axis_place_rate": 55.6,
     "win_bets": 0,
     "win_hit_rate": 0.0,
     "win_roi": 0.0,
-    "trio_hit_rate": 17.3,
-    "trio_roi": 17257.7,
-    "composite_score": 7789.41
+    "trio_hit_rate": 17.1,
+    "trio_roi": 17139.5,
+    "composite_score": 7736.95
   },
   "baseline_summary": {
     "ai_weight": 0.8,
     "place_blend": 0.5,
-    "max_axis_odds": 30.0,
+    "max_axis_odds": 25.0,
     "ev_threshold": 1.15,
     "n_races": 846,
-    "axis_place_rate": 52.4,
+    "axis_place_rate": 54.9,
     "win_bets": 0,
     "win_hit_rate": 0.0,
     "win_roi": 0.0,
-    "trio_hit_rate": 16.8,
-    "trio_roi": 16784.9,
-    "composite_score": 7576.36
+    "trio_hit_rate": 16.9,
+    "trio_roi": 16903.1,
+    "composite_score": 7630.24
   },
   "user_history_summary": {
     "has_data": false,
