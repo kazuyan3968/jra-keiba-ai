@@ -426,14 +426,14 @@ def fetch_shutuba_and_odds(race_id: str, date_str: str) -> dict:
     if title_el and not re.search(r"[\(（\[]\s*(?:J\.?\s*)?G[123]|[\(（\[]\s*L\s*[\)）\]]", race_title, re.IGNORECASE):
         grade_icon = title_el.select_one("span[class*='Icon_GradeType']")
         if grade_icon:
-            g_cls = " ".join(grade_icon.get("class") or [])
-            if "Icon_GradeType1" in g_cls and "Icon_GradeType15" not in g_cls:
+            g_classes = set(grade_icon.get("class") or [])
+            if "Icon_GradeType1" in g_classes:
                 race_title = f"{race_title} (G1)"
-            elif "Icon_GradeType2" in g_cls:
+            elif "Icon_GradeType2" in g_classes:
                 race_title = f"{race_title} (G2)"
-            elif "Icon_GradeType3" in g_cls:
+            elif "Icon_GradeType3" in g_classes:
                 race_title = f"{race_title} (G3)"
-            elif "Icon_GradeType15" in g_cls:
+            elif "Icon_GradeType15" in g_classes:
                 race_title = f"{race_title} (L)"
 
     data01_el = soup.select_one(".RaceData01")
