@@ -423,6 +423,18 @@ def fetch_shutuba_and_odds(race_id: str, date_str: str) -> dict:
     venue = VENUE_CODE_MAP.get(str(race_id)[4:6], "東京")
     title_el = soup.select_one(".RaceName")
     race_title = title_el.get_text(" ", strip=True) if title_el else ""
+    if title_el and not re.search(r"[\(（\[]\s*(?:J\.?\s*)?G[123]|[\(（\[]\s*L\s*[\)）\]]", race_title, re.IGNORECASE):
+        grade_icon = title_el.select_one("span[class*='Icon_GradeType']")
+        if grade_icon:
+            g_cls = " ".join(grade_icon.get("class") or [])
+            if "Icon_GradeType1" in g_cls and "Icon_GradeType15" not in g_cls:
+                race_title = f"{race_title} (G1)"
+            elif "Icon_GradeType2" in g_cls:
+                race_title = f"{race_title} (G2)"
+            elif "Icon_GradeType3" in g_cls:
+                race_title = f"{race_title} (G3)"
+            elif "Icon_GradeType15" in g_cls:
+                race_title = f"{race_title} (L)"
 
     data01_el = soup.select_one(".RaceData01")
     data01_txt = data01_el.get_text(" ", strip=True) if data01_el else ""
