@@ -18,7 +18,6 @@ importlib.reload(win5_engine)
 importlib.reload(horse_detail_view)
 from harville_calculator import (
     build_budget_mode_tickets,
-    build_trio_strategies,
     calculate_exacta_probabilities,
     calculate_horse_place_probs,
     calculate_pair_probabilities,
@@ -202,7 +201,7 @@ div[data-testid="stHorizontalBlock"]:has(button[key*="frag_pick_h_"]) {
 
 .shutuba-wrapper {
     background: #ffffff; border-radius: 10px; overflow-x: auto;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.06); border: 1px solid #e2e8f0; margin-bottom: 20px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.06); border: 1px solid #e2e8f0; margin-bottom: 18px;
 }
 .shutuba-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; text-align: center; }
 .shutuba-table thead th {
@@ -272,6 +271,18 @@ div[data-testid="stHorizontalBlock"]:has(button[key*="frag_pick_h_"]) {
 }
 .horse-chip-axis { background: #fef2f2; border-color: #fca5a5; color: #b91c1c; }
 
+.highlight-card {
+    background: #ffffff; border-left: 5px solid #192442; border-radius: 10px;
+    padding: 16px 20px; margin-top: 6px; margin-bottom: 20px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.06); border: 1px solid #e2e8f0; border-left: 5px solid #192442;
+}
+.highlight-title {
+    font-size: 1.02rem; font-weight: 800; color: #192442; margin-bottom: 6px;
+}
+.highlight-body {
+    font-size: 0.94rem; color: #334155; line-height: 1.65; margin: 0;
+}
+
 .help-card {
     background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px;
     padding: 18px 22px; margin-bottom: 16px; box-shadow: 0 2px 6px rgba(0,0,0,0.05);
@@ -280,10 +291,6 @@ div[data-testid="stHorizontalBlock"]:has(button[key*="frag_pick_h_"]) {
 .help-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; margin-top: 8px; }
 .help-table th { background-color: #f1f5f9; color: #192442; text-align: left; padding: 8px 12px; border: 1px solid #cbd5e1; width: 24%; }
 .help-table td { padding: 8px 12px; border: 1px solid #e2e8f0; color: #334155; line-height: 1.5; }
-.formula-box {
-    background: #f8fafc; border: 1px solid #cbd5e1; border-left: 4px solid #192442;
-    padding: 10px 14px; border-radius: 6px; font-family: Consolas, monospace; font-size: 0.88rem; color: #0f172a; margin: 8px 0;
-}
 </style>
 """,
     unsafe_allow_html=True,
@@ -439,6 +446,51 @@ def _detect_banner_grade_style(race_title: str, is_hurdle: bool = False) -> tupl
     return "race-banner", ""
 
 
+def build_race_highlight_text(
+    df_sorted: pd.DataFrame,
+    surface_short: str,
+    dist_i: int,
+    ev_th: float,
+) -> str:
+    """AIの算出データから約100文字のレース見どころ文を即時生成する"""
+    n_horses = len(df_sorted)
+    if n_horses == 0:
+        return "出走データを確認中です。"
+
+    top1 = df_sorted.iloc[0]
+    n1 = str(top1["horse_name"])
+    p1 = float(top1["pred_place_pct"])
+    o1 = float(top1["win_odds"])
+
+    if n_horses >= 2:
+        top2 = df_sorted.iloc[1]
+        n2 = str(top2["horse_name"])
+        p2 = float(top2["pred_place_pct"])
+    else:
+        n2, p2 = "", 0.0
+
+    p3 = float(df_sorted.iloc[2]["pred_place_pct"]) if n_horses >= 3 else 0.0
+
+    if p1 - p2 >= 10.0:
+        core_txt = f"◎{n1}（3着内率{p1:.0f}%）が抜けた評価で軸として最有力。"
+    elif n2 and (p2 - p3 >= 7.0):
+        core_txt = f"◎{n1}と○{n2}の上位2頭がリードする2強ムード。"
+    else:
+        core_txt = f"◎{n1}を中心に上位が拮抗する混戦模様。"
+
+    sub_df = df_sorted.iloc[2:7] if n_horses > 2 else df_sorted.iloc[0:0]
+    ev_cands = sub_df[(sub_df["単勝期待値(EV)"] >= ev_th) & (sub_df["win_odds"] >= 6.0)]
+    if not ev_cands.empty:
+        best_hole = ev_cands.sort_values("単勝期待値(EV)", ascending=False).iloc[0]
+        hole_txt = f"妙味十分の{str(best_hole['horse_name'])}（EV{float(best_hole['単勝期待値(EV)']):.2f}）の絡みで高配当も。"
+    elif o1 >= 5.0:
+        hole_txt = f"軸の{n1}が{o1:.1f}倍と妙味があり、手広く流して配当を狙いたい。"
+    else:
+        hole_txt = "堅実な決着が見込まれるため、相手を絞って効率よく狙いたい。"
+
+    return f"{surface_short}{dist_i}m・{n_horses}頭立て。{core_txt}{hole_txt}"
+
+
 model_path = "models/keiba_lgbm.pkl"
 model_mtime = os.path.getmtime(model_path) if os.path.exists(model_path) else 0.0
 artifact = load_artifact(model_mtime)
@@ -547,13 +599,6 @@ ev_threshold = st.sidebar.slider(
     step=0.05,
 )
 
-with st.sidebar.expander("詳細フィルタ"):
-    min_win_prob = st.slider("単勝 最低予測勝率（%）", min_value=0.0, max_value=20.0, value=3.0, step=0.5)
-    min_pair_prob = st.slider("馬連・ワイド 最低的中率（%）", min_value=0.0, max_value=15.0, value=1.5, step=0.5)
-    min_trio_prob = st.slider("三連複 最低的中率（%）", min_value=0.0, max_value=5.0, value=0.4, step=0.1)
-    max_tickets = st.slider("詳細タブ 最大買い目点数", min_value=3, max_value=25, value=10, step=1)
-    budget = st.number_input("詳細タブ 自由予算（円）", min_value=1000, max_value=100000, value=10000, step=1000)
-
 # 対象出馬表の決定
 if "active_race_df" in st.session_state:
     race_df = st.session_state["active_race_df"].copy()
@@ -611,16 +656,6 @@ budget_modes["mode_200"] = {
     "tickets_df": df_200_tickets,
     "total_cost": cost_200,
 }
-
-trio_strategies = build_trio_strategies(
-    trio_df=trio_df,
-    horses_df=race_df,
-    ev_threshold=ev_threshold,
-    min_prob_pct=min_trio_prob,
-    max_single_tickets=max_tickets,
-    max_followers=min(max_tickets, 8),
-    exclude_fav1=exclude_fav1,
-)
 
 # 人気順・期待値・偏差値風能力スコアの付与
 race_df["popularity"] = race_df["win_odds"].rank(method="min", ascending=True).astype(int)
@@ -1365,107 +1400,21 @@ with tab_main:
     )
 
     # ==========================================================================
-    # 券種別 詳細データ一覧タブ
+    # レースの見どころ（約100文字・AI自動生成）
     # ==========================================================================
-    def allocate_budget(df_target: pd.DataFrame, ev_col: str, odds_col: str, total_budget: int) -> pd.DataFrame:
-        res = df_target.copy()
-        n_rows = len(res)
-        if n_rows == 0:
-            return res
-        weights = res[ev_col] / res[ev_col].sum()
-        raw_alloc = (total_budget * weights) // 100 * 100
-        if total_budget >= n_rows * 100:
-            raw_alloc = raw_alloc.clip(lower=100)
-        res["推奨購入額(円)"] = raw_alloc.astype(int)
-        res["想定払戻(円)"] = (res["推奨購入額(円)"] * res[odds_col]).astype(int)
-        return res
-
-    def format_horse_list(nums: list[int], df_horses: pd.DataFrame) -> str:
-        num_to_name = dict(zip(df_horses["horse_num"].astype(int), df_horses["horse_name"]))
-        return " , ".join([f"{n:02d}({num_to_name.get(n, '')})" for n in sorted(int(x) for x in nums)])
-
-    st.markdown("### 券種別 詳細データ一覧")
-    tab_win, tab_umaren, tab_wide, tab_trio = st.tabs([
-        "単勝 一覧",
-        "馬連 一覧",
-        "ワイド 一覧",
-        "三連複 フォーメーション・単品",
-    ])
-
-    rename_map = {
-        "horse_num": "馬番",
-        "horse_name": "馬名",
-        "win_odds": "単勝オッズ",
-        "pred_win_pct": "予測勝率(%)",
-    }
-
-    with tab_win:
-        win_buy = race_df[(race_df["単勝期待値(EV)"] >= ev_threshold) & (race_df["pred_win_pct"] >= min_win_prob)].copy()
-        if len(win_buy) > 0:
-            win_buy = allocate_budget(win_buy, "単勝期待値(EV)", "win_odds", budget)
-            st.dataframe(
-                win_buy[["印", "horse_num", "horse_name", "win_odds", "pred_win_pct", "単勝期待値(EV)", "推奨購入額(円)", "想定払戻(円)"]]
-                .rename(columns=rename_map)
-                .style.format({"単勝オッズ": "{:.1f}", "予測勝率(%)": "{:.1f}%", "単勝期待値(EV)": "{:.2f}"}),
-                width="stretch",
-                hide_index=True,
-            )
-        else:
-            st.info("条件を満たす単勝買い目がありません。")
-
-    with tab_umaren:
-        umaren_buy = (
-            pairs_df[(pairs_df["馬連期待値(EV)"] >= ev_threshold) & (pairs_df["馬連的中率(%)"] >= min_pair_prob)]
-            .sort_values("馬連期待値(EV)", ascending=False)
-            .head(max_tickets)
-        )
-        if len(umaren_buy) > 0:
-            umaren_buy = allocate_budget(umaren_buy, "馬連期待値(EV)", "馬連オッズ", budget)
-            st.dataframe(
-                umaren_buy[["組み合わせ", "馬名ペア", "馬連オッズ", "馬連的中率(%)", "馬連期待値(EV)", "推奨購入額(円)", "想定払戻(円)"]]
-                .style.format({"馬連オッズ": "{:.1f}", "馬連的中率(%)": "{:.2f}%", "馬連期待値(EV)": "{:.2f}"}),
-                width="stretch",
-                hide_index=True,
-            )
-        else:
-            st.info("条件を満たす馬連買い目がありません。")
-
-    with tab_wide:
-        wide_buy = (
-            pairs_df[(pairs_df["ワイド期待値(EV)"] >= ev_threshold) & (pairs_df["ワイド的中率(%)"] >= min_pair_prob)]
-            .sort_values("ワイド期待値(EV)", ascending=False)
-            .head(max_tickets)
-        )
-        if len(wide_buy) > 0:
-            wide_buy = allocate_budget(wide_buy, "ワイド期待値(EV)", "ワイドオッズ", budget)
-            st.dataframe(
-                wide_buy[["組み合わせ", "馬名ペア", "ワイドオッズ", "ワイド的中率(%)", "ワイド期待値(EV)", "推奨購入額(円)", "想定払戻(円)"]]
-                .style.format({"ワイドオッズ": "{:.1f}", "ワイド的中率(%)": "{:.2f}%", "ワイド期待値(EV)": "{:.2f}"}),
-                width="stretch",
-                hide_index=True,
-            )
-        else:
-            st.info("条件を満たすワイド買い目がありません。")
-
-    with tab_trio:
-        form = trio_strategies["formation"]
-        form_df = form["tickets_df"]
-        if len(form_df) > 0:
-            form_df = allocate_budget(form_df, "三連複期待値(EV)", "三連複オッズ", budget)
-            st.markdown(
-                f"**自動フォーメーション（全 {len(form_df)} 点）** — "
-                f"1列目: `{format_horse_list(form['col1'], race_df)}` ／ "
-                f"2列目: `{format_horse_list(form['col2'], race_df)}` ／ "
-                f"3列目: `{format_horse_list(form['col3'], race_df)}`"
-            )
-            st.dataframe(
-                form_df[["組み合わせ", "馬名トリオ", "三連複オッズ", "三連複的中率(%)", "三連複期待値(EV)", "推奨購入額(円)", "想定払戻(円)"]]
-                .style.format({"三連複オッズ": "{:.1f}", "三連複的中率(%)": "{:.2f}%", "三連複期待値(EV)": "{:.2f}"}),
-                width="stretch",
-                hide_index=True,
-            )
-        else:
-            st.info("フォーメーションを構築できる候補が不足しています。")
+    highlight_txt = build_race_highlight_text(
+        df_sorted=race_df,
+        surface_short=surface_short,
+        dist_i=dist_i,
+        ev_th=ev_threshold,
+    )
+    highlight_html = (
+        '<div class="highlight-card">'
+        '<div class="highlight-title">AI レースの見どころ</div>'
+        f'<p class="highlight-body">{html.escape(highlight_txt)}</p>'
+        '</div>'
+    )
+    st.markdown(highlight_html, unsafe_allow_html=True)
 
 # ==============================================================================
 # タブ2：WIN5 期待値予想ツール
@@ -1680,7 +1629,7 @@ with tab_help:
         '<div class="help-card">'
         '<h4>1. KAZUYAN AI モデルと学習データの状態</h4>'
         f'<p style="margin-bottom:8px;"><strong>ステータス：</strong> {t_badge_esc}</p>'
-        f'<p style="color:#475569; margin-bottom:10px;">{t_detail_esc}</p>'
+        f'<p style="color:#475569; margin-bottom:0;">{t_detail_esc}</p>'
         '</div>'
         '<div class="help-card">'
         '<h4>2. 馬詳細サイドパネル＆ボタン操作の使い方</h4>'
