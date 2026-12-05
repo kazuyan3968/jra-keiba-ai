@@ -1052,16 +1052,18 @@ with tab_main:
             hide_index=True,
         )
 
-    elif current_mode == "500":
+	elif current_mode == "500":
         m500 = budget_modes["mode_500"]
         df_500 = m500["tickets_df"]
-        axis_html = render_horse_chips(m500["axis"], race_df, is_axis=True, sort_num=True)
-        foll_html = render_horse_chips(m500["followers"], race_df, is_axis=False, sort_num=True)
+        c1_html = render_horse_chips(m500.get("col1", m500["axis"]), race_df, is_axis=True, sort_num=True)
+        c2_html = render_horse_chips(m500.get("col2", []), race_df, is_axis=False, sort_num=True)
+        c3_html = render_horse_chips(m500.get("col3", m500["followers"]), race_df, is_axis=False, sort_num=True)
         card_500 = (
             '<div class="bet-card">'
-            f'<div class="bet-card-title">500円モード：3連複 2頭軸5頭流し（計 {len(df_500)}点 × 100円 ＝ {m500["total_cost"]}円）</div>'
-            f'<div style="margin-bottom:6px;"><strong>軸2頭：</strong> {axis_html}</div>'
-            f'<div><strong>相手5頭：</strong> {foll_html}</div>'
+            f'<div class="bet-card-title">500円モード：3連複 フォーメーション 1−2−4（計 {len(df_500)}点 × 100円 ＝ {m500["total_cost"]}円）</div>'
+            f'<div style="margin-bottom:5px;"><strong>1列目（◎）：</strong> {c1_html}</div>'
+            f'<div style="margin-bottom:5px;"><strong>2列目（○▲）：</strong> {c2_html}</div>'
+            f'<div><strong>3列目（○▲△☆）：</strong> {c3_html}</div>'
             '</div>'
         )
         st.markdown(card_500, unsafe_allow_html=True)
