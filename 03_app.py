@@ -675,7 +675,7 @@ score_map = dict(
         zip(race_df["pred_place_pct"].astype(float), race_df["pred_win_pct"].astype(float)),
     )
 )
-axis_ordered = sorted([int(h) for h in m500_ref.get("axis", [])], key=lambda h: score_map.get(h, (0.0, 0.0)), reverse=True)
+axis_ordered = [int(h) for h in m500_ref.get("axis", [])]
 foll_ordered = sorted([int(h) for h in m500_ref.get("followers", [])], key=lambda h: score_map.get(h, (0.0, 0.0)), reverse=True)
 used_nums = set(axis_ordered) | set(foll_ordered)
 rest_ordered = sorted(

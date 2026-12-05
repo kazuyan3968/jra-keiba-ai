@@ -295,14 +295,32 @@ def build_budget_mode_tickets(
 
     cand_h = cand_h.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False]).reset_index(drop=True)
 
-    # --- 1. 軸2頭と相手5頭の選定（500円モード＆2000円モード共通） ---
-    safe_axis = cand_h[cand_h["win_odds"] <= float(max_axis_odds)]
+# --- 1. 軸2頭と相手5頭の選定（500円モード＆2000円モード共通） ---
+    safe_axis = cand_h[cand_h["win_odds"] <= float(max_axis_odds)].copy()
     if len(safe_axis) < 2:
-        safe_axis = cand_h[cand_h["win_odds"] <= 50.0]
+        safe_axis = cand_h[cand_h["win_odds"] <= 50.0].copy()
     if len(safe_axis) < 2:
-        safe_axis = cand_h
+        safe_axis = cand_h.copy()
 
-    axis_nums = safe_axis["horse_num"].head(2).astype(int).tolist()
+    # 案A：3着内率 × 単勝期待値(EV) で軸スコアを算出（スタイル別にEV比重を調整）
+    pl_clip = safe_axis["pred_place_pct"].clip(1.0, 95.0)
+    ev_clip = safe_axis["win_ev"].clip(0.35, 2.50)
+    if style_mode == "solid":
+        # 堅実重視：3着内率を最優先しつつ、極端に妙味の薄い馬だけ微減
+        safe_axis["_axis_score"] = (pl_clip ** 1.00) * (ev_clip ** 0.15)
+    elif style_mode == "upset":
+        # 穴狙い特化：期待値(EV)を強く反映し、妙味のある中穴を積極的に◎へ
+        safe_axis["_axis_score"] = (pl_clip ** 0.65) * (ev_clip ** 0.85)
+    else:
+        # 標準バランス：実力と期待値の両立（人気馬の過剰評価を抑え、妙味ある有力馬を◎へ）
+        safe_axis["_axis_score"] = (pl_clip ** 0.80) * (ev_clip ** 0.55)
+
+    axis_nums = (
+        safe_axis.sort_values(["_axis_score", "pred_place_pct"], ascending=[False, False])["horse_num"]
+        .head(2)
+        .astype(int)
+        .tolist()
+    )
     ax_set = set(axis_nums)
 
     rem_h = cand_h[~cand_h["horse_num"].isin(ax_set)].copy()
