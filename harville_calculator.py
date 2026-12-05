@@ -67,6 +67,11 @@ def _build_odds_lookup(odds_df: pd.DataFrame | None, val_col: str) -> dict[str, 
     return lookup
 
 
+def _payout_10yen(odds_val: float) -> int:
+    """JRAの払戻金ルール（10円単位）に合わせて想定払戻額を算出する"""
+    return int(round(float(odds_val) * 10.0)) * 10
+
+
 def calculate_pair_probabilities(
     df: pd.DataFrame,
     prob_col: str = "win_prob",
@@ -107,10 +112,8 @@ def calculate_pair_probabilities(
         comb_key = f"{h1:02d}-{h2:02d}"
         pair_name = f"{h_names[i]} - {h_names[j]}"
 
-        # 馬連的中率: P(i,j) + P(j,i)
         p_uma = p[i] * (p[j] / max(1.0 - p[i], 1e-9)) + p[j] * (p[i] / max(1.0 - p[j], 1e-9))
 
-        # ワイド的中率: i,j が3着以内に入る6通りすべて
         p_wide = p_uma
         if n >= 3:
             for k in range(n):
@@ -147,7 +150,7 @@ def calculate_pair_probabilities(
             "ワイドオッズ": round(o_wide, 1),
             "ワイド的中率(%)": round(p_wide * 100.0, 2),
             "ワイド期待値(EV)": round(ev_wide, 2),
-            "想定払戻(円)": int(round(o_wide * 100)),
+            "想定払戻(円)": _payout_10yen(o_wide),
         })
 
     return pd.DataFrame(rows, columns=cols)
@@ -199,7 +202,7 @@ def calculate_exacta_probabilities(
             "馬単オッズ": round(o_ex, 1),
             "馬単的中率(%)": round(p_ex * 100.0, 2),
             "馬単期待値(EV)": round(p_ex * o_ex, 2),
-            "想定払戻(円)": int(round(o_ex * 100)),
+            "想定払戻(円)": _payout_10yen(o_ex),
         })
 
     return pd.DataFrame(rows, columns=cols)
@@ -261,7 +264,7 @@ def calculate_trio_probabilities(
             "三連複オッズ": round(o_trio, 1),
             "三連複的中率(%)": round(p_trio * 100.0, 2),
             "三連複期待値(EV)": round(p_trio * o_trio, 2),
-            "想定払戻(円)": int(round(o_trio * 100)),
+            "想定払戻(円)": _payout_10yen(o_trio),
         })
 
     return pd.DataFrame(rows, columns=cols)
@@ -278,7 +281,8 @@ def build_budget_mode_tickets(
 ) -> dict:
     """
     300円 / 500円 / 2000円の各買い目モードを自動構築する。
-    馬番重複や少頭数でもクラッシュしない安全ガード付き。
+    ・500円モード：3連複フォーメーション 1頭(◎) - 2頭(○▲) - 4頭(○▲△☆) ＝ 計5点
+    ・想定払戻はすべてJRA仕様の10円単位に丸める。
     """
     df_h = horses_df.copy()
     df_h["horse_num"] = df_h["horse_num"].astype(int)
@@ -295,66 +299,88 @@ def build_budget_mode_tickets(
 
     cand_h = cand_h.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False]).reset_index(drop=True)
 
-# --- 1. 軸2頭と相手5頭の選定（500円モード＆2000円モード共通） ---
-    safe_axis = cand_h[cand_h["win_odds"] <= float(max_axis_odds)].copy()
-    if len(safe_axis) < 2:
-        safe_axis = cand_h[cand_h["win_odds"] <= 50.0].copy()
-    if len(safe_axis) < 2:
-        safe_axis = cand_h.copy()
+    # --- 1. フォーメーション各枠の選定（◎ / ○▲ / △☆） ---
+    # 1列目（◎）：3着内率最優先の大黒柱
+    safe_c1 = cand_h[cand_h["win_odds"] <= float(max_axis_odds)].copy()
+    if safe_c1.empty:
+        safe_c1 = cand_h[cand_h["win_odds"] <= 50.0].copy()
+    if safe_c1.empty:
+        safe_c1 = cand_h.copy()
 
-    # 案A：3着内率 × 単勝期待値(EV) で軸スコアを算出（スタイル別にEV比重を調整）
-    pl_clip = safe_axis["pred_place_pct"].clip(1.0, 95.0)
-    ev_clip = safe_axis["win_ev"].clip(0.35, 2.50)
-    if style_mode == "solid":
-        # 堅実重視：3着内率を最優先しつつ、極端に妙味の薄い馬だけ微減
-        safe_axis["_axis_score"] = (pl_clip ** 1.00) * (ev_clip ** 0.15)
-    elif style_mode == "upset":
-        # 穴狙い特化：期待値(EV)を強く反映し、妙味のある中穴を積極的に◎へ
-        safe_axis["_axis_score"] = (pl_clip ** 0.65) * (ev_clip ** 0.85)
+    if style_mode == "upset":
+        safe_c1["_c1_sc"] = (safe_c1["pred_place_pct"].clip(1.0, 95.0) ** 0.85) * (safe_c1["win_ev"].clip(0.4, 2.5) ** 0.35)
+        col1_nums = safe_c1.sort_values(["_c1_sc", "pred_place_pct"], ascending=[False, False])["horse_num"].head(1).astype(int).tolist()
     else:
-        # 標準バランス：実力と期待値の両立（人気馬の過剰評価を抑え、妙味ある有力馬を◎へ）
-        safe_axis["_axis_score"] = (pl_clip ** 0.80) * (ev_clip ** 0.55)
+        col1_nums = safe_c1.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False])["horse_num"].head(1).astype(int).tolist()
 
-    axis_nums = (
-        safe_axis.sort_values(["_axis_score", "pred_place_pct"], ascending=[False, False])["horse_num"]
+    # 2列目（○・▲）：残りの馬から「実力×期待値」バランス上位2頭
+    rem_for_c2 = cand_h[~cand_h["horse_num"].isin(col1_nums)].copy()
+    pl2 = rem_for_c2["pred_place_pct"].clip(1.0, 95.0)
+    ev2 = rem_for_c2["win_ev"].clip(0.35, 2.50)
+    if style_mode == "solid":
+        rem_for_c2["_c2_sc"] = (pl2 ** 1.00) * (ev2 ** 0.15)
+    elif style_mode == "upset":
+        rem_for_c2["_c2_sc"] = (pl2 ** 0.65) * (ev2 ** 0.75)
+    else:
+        rem_for_c2["_c2_sc"] = (pl2 ** 0.85) * (ev2 ** 0.45)
+
+    col2_nums = (
+        rem_for_c2.sort_values(["_c2_sc", "pred_place_pct"], ascending=[False, False])["horse_num"]
         .head(2)
         .astype(int)
         .tolist()
     )
-    ax_set = set(axis_nums)
 
-    rem_h = cand_h[~cand_h["horse_num"].isin(ax_set)].copy()
-    if style_mode == "solid":
-        rem_h["_f_score"] = rem_h["pred_place_pct"]
-    elif style_mode == "upset":
-        rem_h["_f_score"] = (rem_h["pred_place_pct"].clip(1.0, 95.0) ** 0.55) * (rem_h["win_ev"].clip(0.4, 3.0) ** 0.85)
-    else:
-        rem_h["_f_score"] = (rem_h["pred_place_pct"].clip(1.0, 95.0) ** 0.90) * (rem_h["win_ev"].clip(0.4, 2.5) ** 0.35)
+    # 3列目追加枠（△堅実枠1頭 ＋ ☆妙味枠1頭）
+    used_c12 = set(col1_nums) | set(col2_nums)
+    rem_for_c3 = cand_h[~cand_h["horse_num"].isin(used_c12)].copy()
 
-    followers_nums = rem_h.sort_values("_f_score", ascending=False)["horse_num"].head(5).astype(int).tolist()
-    foll_set = set(followers_nums)
+    extra_c3_nums: list[int] = []
+    if not rem_for_c3.empty:
+        # △：紐抜け防止のため純粋な3着内率トップ1頭
+        solid_pick = int(rem_for_c3.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False]).iloc[0]["horse_num"])
+        extra_c3_nums.append(solid_pick)
 
-    # 500円モード：三連複 2頭軸5頭流し
+        rem_star = rem_for_c3[rem_for_c3["horse_num"] != solid_pick].copy()
+        if not rem_star.empty:
+            # ☆：高配当狙いのEV上位1頭（極端な無印大穴を避けるため3着内率も加味）
+            if style_mode == "solid":
+                rem_star["_star_sc"] = rem_star["pred_place_pct"]
+            else:
+                rem_star["_star_sc"] = (rem_star["pred_place_pct"].clip(1.0, 95.0) ** 0.55) * (rem_star["win_ev"].clip(0.35, 3.0) ** 0.85)
+            star_pick = int(rem_star.sort_values("_star_sc", ascending=False).iloc[0]["horse_num"])
+            extra_c3_nums.append(star_pick)
+
+    # 3列目（○・▲・△・☆ の4頭）
+    col3_nums = col2_nums + extra_c3_nums
+
+    # 500円モード：3連複フォーメーション（1-2-4 ＝ 最大5点）
+    target_trios: set[tuple[int, int, int]] = set()
+    if len(col1_nums) == 1:
+        a = col1_nums[0]
+        for b in col2_nums:
+            for c in col3_nums:
+                if len({a, b, c}) == 3:
+                    target_trios.add(tuple(sorted((a, b, c))))
+
     trio_500_rows = []
-    if len(ax_set) == 2 and not trio_df.empty:
+    if target_trios and not trio_df.empty:
         for _, r in trio_df.iterrows():
-            s = {int(r["h1"]), int(r["h2"]), int(r["h3"])}
-            if ax_set.issubset(s):
-                rem = s - ax_set
-                if not rem:
-                    continue
-                third = next(iter(rem))
-                if third in foll_set:
-                    rec = r.to_dict()
-                    rec["券種"] = "三連複"
-                    rec["購入額(円)"] = 100
-                    trio_500_rows.append(rec)
+            key_t = tuple(sorted((int(r["h1"]), int(r["h2"]), int(r["h3"]))))
+            if key_t in target_trios:
+                rec = r.to_dict()
+                rec["券種"] = "三連複"
+                rec["購入額(円)"] = 100
+                trio_500_rows.append(rec)
 
     df_500 = pd.DataFrame(trio_500_rows)
     if not df_500.empty:
         df_500 = df_500.sort_values("三連複期待値(EV)", ascending=False).reset_index(drop=True)
     else:
         df_500 = pd.DataFrame(columns=["券種", "組み合わせ", "馬名トリオ", "三連複オッズ", "三連複的中率(%)", "三連複期待値(EV)", "購入額(円)", "想定払戻(円)"])
+
+    axis_nums = col1_nums
+    followers_nums = col3_nums
 
     # --- 2. 300円モード：全券種から厳選3点 ---
     pool_rows = []
@@ -367,7 +393,7 @@ def build_budget_mode_tickets(
             "的中率(%)": round(float(r["pred_win_pct"]), 2),
             "期待値(EV)": round(float(r["win_ev"]), 2),
             "購入額(円)": 100,
-            "想定払戻(円)": int(round(float(r["win_odds"]) * 100)),
+            "想定払戻(円)": _payout_10yen(float(r["win_odds"])),
         })
 
     if not pairs_df.empty:
@@ -381,7 +407,7 @@ def build_budget_mode_tickets(
                 "的中率(%)": float(r["ワイド的中率(%)"]),
                 "期待値(EV)": float(r["ワイド期待値(EV)"]),
                 "購入額(円)": 100,
-                "想定払戻(円)": int(round(float(r["ワイドオッズ"]) * 100)),
+                "想定払戻(円)": _payout_10yen(float(r["ワイドオッズ"])),
             })
         for _, r in p_filt.sort_values("馬連期待値(EV)", ascending=False).head(10).iterrows():
             pool_rows.append({
@@ -392,7 +418,7 @@ def build_budget_mode_tickets(
                 "的中率(%)": float(r["馬連的中率(%)"]),
                 "期待値(EV)": float(r["馬連期待値(EV)"]),
                 "購入額(円)": 100,
-                "想定払戻(円)": int(round(float(r["馬連オッズ"]) * 100)),
+                "想定払戻(円)": _payout_10yen(float(r["馬連オッズ"])),
             })
 
     if not df_500.empty:
@@ -420,9 +446,9 @@ def build_budget_mode_tickets(
     else:
         df_300 = pd.DataFrame(columns=["券種", "組み合わせ", "対象馬名", "オッズ", "的中率(%)", "期待値(EV)", "購入額(円)", "想定払戻(円)"])
 
-    # --- 3. 2000円モード：3連複5点 + 馬単4頭BOX(12点) + ワイド3頭BOX(3点) ---
-    exacta_box_nums = (axis_nums + followers_nums)[:4]
-    wide_box_nums = (axis_nums + followers_nums)[:3]
+    # --- 3. 2000円モード：3連複フォーメーション5点 + 馬単4頭BOX(12点) + ワイド3頭BOX(3点) ---
+    exacta_box_nums = (col1_nums + col3_nums)[:4]
+    wide_box_nums = (col1_nums + col2_nums)[:3]
     ex_box_set = set(exacta_box_nums)
     wd_box_set = set(wide_box_nums)
 
@@ -436,7 +462,7 @@ def build_budget_mode_tickets(
     if not pairs_df.empty and len(wd_box_set) >= 2:
         df_wd_2000 = pairs_df[pairs_df["h1"].isin(wd_box_set) & pairs_df["h2"].isin(wd_box_set)].copy()
         df_wd_2000["購入額(円)"] = 100
-        df_wd_2000["想定払戻(円)"] = (df_wd_2000["ワイドオッズ"] * 100).round().astype(int)
+        df_wd_2000["想定払戻(円)"] = df_wd_2000["ワイドオッズ"].map(_payout_10yen)
         df_wd_2000 = df_wd_2000.sort_values("ワイド期待値(EV)", ascending=False).reset_index(drop=True)
     else:
         df_wd_2000 = pd.DataFrame(columns=["組み合わせ", "馬名ペア", "ワイドオッズ", "ワイド的中率(%)", "ワイド期待値(EV)", "購入額(円)", "想定払戻(円)"])
@@ -449,12 +475,18 @@ def build_budget_mode_tickets(
             "total_cost": int(len(df_300) * 100),
         },
         "mode_500": {
+            "col1": col1_nums,
+            "col2": col2_nums,
+            "col3": col3_nums,
             "axis": axis_nums,
             "followers": followers_nums,
             "tickets_df": df_500,
             "total_cost": int(len(df_500) * 100),
         },
         "mode_2000": {
+            "trio_col1": col1_nums,
+            "trio_col2": col2_nums,
+            "trio_col3": col3_nums,
             "trio_axis": axis_nums,
             "trio_followers": followers_nums,
             "exacta_box": exacta_box_nums,
