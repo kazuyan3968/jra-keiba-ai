@@ -12,10 +12,12 @@ import streamlit.components.v1 as components
 import harville_calculator
 import win5_engine
 import horse_detail_view
+import pickup_races_view
 
 importlib.reload(harville_calculator)
 importlib.reload(win5_engine)
 importlib.reload(horse_detail_view)
+importlib.reload(pickup_races_view)
 from harville_calculator import (
     build_budget_mode_tickets,
     calculate_exacta_probabilities,
@@ -749,8 +751,9 @@ navbar_html = (
 )
 st.markdown(navbar_html, unsafe_allow_html=True)
 
-tab_main, tab_win5, tab_stats, tab_help = st.tabs([
+tab_main, tab_pickup, tab_win5, tab_stats, tab_help = st.tabs([
     "レース予想・買い目",
+    "本日の勝負レース",
     "WIN5 期待値予想",
     "戦績・回収率",
     "ヘルプ・算出ロジック解説",
@@ -1430,6 +1433,25 @@ with tab_win5:
         selected_style_mode=selected_style_mode,
         exclude_fav1=exclude_fav1,
         style_short_badge=style_short_badge,
+    )
+
+# ==============================================================================
+# タブ2：本日の勝負レース（競馬新聞風）
+# ==============================================================================
+with tab_pickup:
+    pickup_races_view.render_pickup_races_tab(
+        fetched_list=st.session_state.get("fetched_race_list", []),
+        date_str=st.session_state.get("fetched_race_date", target_date_str),
+        artifact=artifact,
+        train_model=train_model,
+        shutuba_scraper=shutuba_scraper,
+        ai_weight=ai_weight,
+        place_blend=float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0)),
+        selected_style_mode=selected_style_mode,
+        exclude_fav1=exclude_fav1,
+        max_axis_odds=float(tuned_cfg.get("max_axis_odds", 20.0)),
+        ev_threshold=ev_threshold,
+        on_select_race_cb=load_race_into_session,
     )
 
 # ==============================================================================
