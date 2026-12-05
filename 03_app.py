@@ -1052,7 +1052,7 @@ with tab_main:
             hide_index=True,
         )
 
-	elif current_mode == "500":
+    elif current_mode == "500":
         m500 = budget_modes["mode_500"]
         df_500 = m500["tickets_df"]
         c1_html = render_horse_chips(m500.get("col1", m500["axis"]), race_df, is_axis=True, sort_num=True)
