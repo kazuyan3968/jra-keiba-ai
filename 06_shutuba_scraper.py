@@ -110,15 +110,19 @@ def fetch_race_list_by_date(date_str: str) -> list[dict]:
         venue = VENUE_CODE_MAP[venue_code]
         race_num = int(rid[10:12])
         title_el = a.select_one(".ItemTitle")
-        r_title = title_el.get_text(strip=True) if title_el else a.get_text(" ", strip=True)
+        full_a_txt = a.get_text(" ", strip=True)
+        r_title = title_el.get_text(strip=True) if title_el else full_a_txt
         r_title = re.sub(r"^\d{1,2}R\s*", "", r_title).strip()
-        label = f"{venue} {race_num}R {r_title}".strip()
+        is_hurdle = ("障害" in r_title) or bool(re.search(r"障\s*\d{3,4}m?", full_a_txt))
+        r_num_str = f"{race_num}R(障)" if is_hurdle else f"{race_num}R"
+        label = f"{venue} {r_num_str} {r_title}".strip()
 
         races.append({
             "race_id": rid,
             "venue": venue,
             "race_num": race_num,
             "race_title": r_title,
+            "is_hurdle": is_hurdle,
             "label": label,
         })
 

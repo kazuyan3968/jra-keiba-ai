@@ -293,6 +293,47 @@ div[data-testid="stHorizontalBlock"]:has(button[key*="frag_pick_h_"]) {
 .help-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; margin-top: 8px; }
 .help-table th { background-color: #f1f5f9; color: #192442; text-align: left; padding: 8px 12px; border: 1px solid #cbd5e1; width: 24%; }
 .help-table td { padding: 8px 12px; border: 1px solid #e2e8f0; color: #334155; line-height: 1.5; }
+
+/* スマホ表示時のボタン横並び・グリッド化 */
+@media (max-width: 768px) {
+    /* 会場ボタン（中山・中京・阪神・最新更新）を横並び */
+    .venue-nav-zone + div[data-testid="stHorizontalBlock"] {
+        display: grid !important;
+        grid-template-columns: repeat(4, 1fr) !important;
+        gap: 6px !important;
+    }
+    /* レース番号（←前R・1R〜12R・次R→）を4列グリッド */
+    .race-nav-zone + div[data-testid="stHorizontalBlock"] {
+        display: grid !important;
+        grid-template-columns: repeat(4, 1fr) !important;
+        gap: 6px !important;
+    }
+    /* 買い目モード（200円/300円/500円/2000円）を2×2グリッド */
+    .mode-btn-zone + div[data-testid="stHorizontalBlock"] {
+        display: grid !important;
+        grid-template-columns: repeat(2, 1fr) !important;
+        gap: 8px !important;
+    }
+    /* 各カラムの幅制限を解除 */
+    .venue-nav-zone + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+    .race-nav-zone + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+    .mode-btn-zone + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
+        width: 100% !important;
+        min-width: 0 !important;
+        flex: unset !important;
+    }
+    /* スマホ用にボタン文字と余白を少しコンパクト化 */
+    .venue-nav-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button,
+    .race-nav-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button {
+        padding: 2px 4px !important;
+        min-height: 36px !important;
+        height: 36px !important;
+    }
+    .venue-nav-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button p,
+    .race-nav-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button p {
+        font-size: 0.80rem !important;
+    }
+}
 </style>
 """,
     unsafe_allow_html=True,
@@ -841,8 +882,10 @@ with tab_main:
             for idx_r, r_item in enumerate(venue_races):
                 with nav_cols[idx_r + 1]:
                     is_cur_r = (r_item["race_id"] == race_id_str)
+                    is_h = bool(r_item.get("is_hurdle")) or ("障害" in str(r_item.get("race_title", "")))
+                    r_btn_label = f"{r_item['race_num']}R(障)" if is_h else f"{r_item['race_num']}R"
                     if st.button(
-                        f"{r_item['race_num']}R",
+                        r_btn_label,
                         key=f"btn_rnum_{r_item['race_id']}",
                         type="primary" if is_cur_r else "secondary",
                         width="stretch",
