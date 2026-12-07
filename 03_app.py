@@ -1147,14 +1147,15 @@ with tab_main:
         df_trio_2000 = m2000["trio_df"]
         df_exacta_2000 = m2000["exacta_df"]
         df_wide_2000 = m2000["wide_df"]
-        t_ax_html = render_horse_chips(m2000["trio_axis"], race_df, is_axis=True, sort_num=True)
-        t_fl_html = render_horse_chips(m2000["trio_followers"], race_df, is_axis=False, sort_num=True)
+        t_c1_html = render_horse_chips(m2000.get("trio_col1", m2000["trio_axis"]), race_df, is_axis=True, sort_num=True)
+        t_c2_html = render_horse_chips(m2000.get("trio_col2", []), race_df, is_axis=False, sort_num=True)
+        t_c3_html = render_horse_chips(m2000.get("trio_col3", m2000["trio_followers"]), race_df, is_axis=False, sort_num=True)
         ex_bx_html = render_horse_chips(m2000["exacta_box"], race_df, is_axis=False, sort_num=True)
         wd_bx_html = render_horse_chips(m2000["wide_box"], race_df, is_axis=False, sort_num=True)
         card_2000 = (
             '<div class="bet-card">'
             f'<div class="bet-card-title">2000円モード：3券種フルパッケージ（計 20点 × 100円 ＝ {m2000["total_cost"]:,}円）</div>'
-            f'<div style="margin-bottom:5px;"><strong>1. 3連複 2頭軸5頭流し（500円）：</strong> 軸 {t_ax_html} ／ 相手 {t_fl_html}</div>'
+            f'<div style="margin-bottom:5px;"><strong>1. 3連複 フォーメーション 1−2−4（500円）：</strong> {t_c1_html} − {t_c2_html} − {t_c3_html}</div>'
             f'<div style="margin-bottom:5px;"><strong>2. 馬単 4頭ボックス（1200円）：</strong> {ex_bx_html}</div>'
             f'<div><strong>3. ワイド 3頭ボックス（300円）：</strong> {wd_bx_html}</div>'
             '</div>'
@@ -1168,7 +1169,7 @@ with tab_main:
 
         col_left, col_right = st.columns(2)
         with col_left:
-            st.markdown("#### 1. 3連複 2頭軸5頭流し（5点・500円）")
+            st.markdown("#### 1. 3連複 フォーメーション 1−2−4（5点・500円）")
             st.dataframe(
                 df_trio_2000[["組み合わせ", "馬名トリオ", "三連複オッズ", "三連複的中率(%)", "三連複期待値(EV)", "想定払戻(円)"]]
                 .style.format({"三連複オッズ": "{:.1f}", "三連複的中率(%)": "{:.2f}%", "三連複期待値(EV)": "{:.2f}"}),
