@@ -1306,8 +1306,8 @@ with tab_main:
                     st.session_state["selected_detail_horse"] = u_t
                     sel_detail_h = u_t
 
-has_result = ("actual_rank" in df_view.columns) and df_view["actual_rank"].notna().any()
-        rank_th = "<th>着順</th>" if has_result else ""
+       has_result = ("actual_rank" in df_view.columns) and df_view["actual_rank"].notna().any()
+       rank_th = "<th>着順</th>" if has_result else ""
 
         table_rows_html = []
         for _, r in df_view.iterrows():
