@@ -68,6 +68,15 @@ HORSE_FEATURE_COLS = [
     "horse_same_surf_place_rate",
     "horse_same_venue_place_rate",
     "horse_same_dist_place_rate",
+    # --- 新馬戦・血統（父・母父）特徴量 ---
+    "is_shinba",
+    "rel_horse_weight",
+    "trainer_shinba_excess_place",
+    "jockey_shinba_excess_place",
+    "sire_excess_place",
+    "sire_surface_excess_place",
+    "sire_shinba_excess_place",
+    "bms_excess_place",
 ]
 
 JOCKEY_EXCESS_COLS = [
@@ -375,6 +384,46 @@ def _dist_bucket_series(dist_s: pd.Series) -> pd.Series:
     return b
 
 
+def _attach_pedigree_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """data/pedigree_cache.csv から父(sire)・母父(bms)を安全に補完し、sire_clean / bms_clean を付与する"""
+    ped_path = os.path.join("data", "pedigree_cache.csv")
+    sire_map: dict[str, str] = {}
+    bms_map: dict[str, str] = {}
+    if os.path.exists(ped_path) and "horse_id" in df.columns:
+        try:
+            ped_df = pd.read_csv(ped_path, dtype=str).drop_duplicates(subset=["horse_id"], keep="last")
+            hid_keys = ped_df["horse_id"].fillna("").astype(str).str.strip()
+            if "sire" in ped_df.columns:
+                sire_map = dict(zip(hid_keys, ped_df["sire"].fillna("UNKNOWN").astype(str).str.strip()))
+            if "bms" in ped_df.columns:
+                bms_map = dict(zip(hid_keys, ped_df["bms"].fillna("UNKNOWN").astype(str).str.strip()))
+        except Exception:
+            pass
+
+    if "horse_id" in df.columns:
+        hid_s = df["horse_id"].fillna("").astype(str).str.strip()
+    else:
+        hid_s = pd.Series("", index=df.index, dtype="object")
+
+    if "sire" in df.columns:
+        sire_raw = df["sire"].fillna("").astype(str).str.strip()
+        sire_fill = hid_s.map(sire_map).fillna("UNKNOWN")
+        sire_val = sire_raw.where((sire_raw != "") & (sire_raw != "UNKNOWN"), sire_fill)
+    else:
+        sire_val = hid_s.map(sire_map).fillna("UNKNOWN")
+
+    if "bms" in df.columns:
+        bms_raw = df["bms"].fillna("").astype(str).str.strip()
+        bms_fill = hid_s.map(bms_map).fillna("UNKNOWN")
+        bms_val = bms_raw.where((bms_raw != "") & (bms_raw != "UNKNOWN"), bms_fill)
+    else:
+        bms_val = hid_s.map(bms_map).fillna("UNKNOWN")
+
+    df["sire_clean"] = sire_val.fillna("UNKNOWN").astype(str).str.strip().replace("", "UNKNOWN")
+    df["bms_clean"] = bms_val.fillna("UNKNOWN").astype(str).str.strip().replace("", "UNKNOWN")
+    return df
+
+
 def normalize_raw_columns(df: pd.DataFrame) -> pd.DataFrame:
     data = df.copy()
     alias_groups = {
@@ -495,19 +544,40 @@ def build_entity_stats_artifact(train_df: pd.DataFrame) -> dict:
     df["excess_win"] = df["is_win"].to_numpy(dtype=float) - mkt_win
     df["excess_place"] = df["is_place"].to_numpy(dtype=float) - mkt_place
 
-    def _agg_excess(cols: list[str], col_name: str, prior_w: float, clip_abs: float) -> dict:
-        g = df.groupby(cols).agg(cnt=(col_name, "count"), s=(col_name, "sum"))
+    df = _attach_pedigree_columns(df)
+    is_shinba_mask = (
+        df["race_title"].fillna("").astype(str).str.contains("新馬", regex=False)
+        if "race_title" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+    shinba_df = df[is_shinba_mask].copy()
+
+    def _agg_excess_on(sub_df: pd.DataFrame, cols: list[str], col_name: str, prior_w: float, clip_abs: float) -> dict:
+        if sub_df.empty:
+            return {}
+        g = sub_df.groupby(cols).agg(cnt=(col_name, "count"), s=(col_name, "sum"))
         vals = (g["s"] / (g["cnt"] + float(prior_w))).clip(lower=-clip_abs, upper=clip_abs)
         if len(cols) == 1:
-            return {str(k): round(float(v), 5) for k, v in vals.items()}
-        return {"|".join(str(x) for x in k): round(float(v), 5) for k, v in vals.items()}
+            return {str(k): round(float(v), 5) for k, v in vals.items() if str(k) != "UNKNOWN"}
+        return {
+            "|".join(str(x) for x in k): round(float(v), 5)
+            for k, v in vals.items()
+            if str(k[0]) != "UNKNOWN"
+        }
 
     stats_out = {
-        "jockey_excess_win": _agg_excess(["jockey_clean"], "excess_win", 80.0, EXCESS_RATE_CLIP),
-        "jockey_excess_place": _agg_excess(["jockey_clean"], "excess_place", 80.0, EXCESS_RATE_CLIP),
-        "jockey_surface_excess_win": _agg_excess(["jockey_clean", "surface_clean"], "excess_win", 50.0, EXCESS_RATE_CLIP),
-        "trainer_excess_win": _agg_excess(["trainer_clean"], "excess_win", 80.0, TRAINER_EXCESS_CLIP),
-        "trainer_excess_place": _agg_excess(["trainer_clean"], "excess_place", 80.0, TRAINER_EXCESS_CLIP),
+        "jockey_excess_win": _agg_excess_on(df, ["jockey_clean"], "excess_win", 80.0, EXCESS_RATE_CLIP),
+        "jockey_excess_place": _agg_excess_on(df, ["jockey_clean"], "excess_place", 80.0, EXCESS_RATE_CLIP),
+        "jockey_surface_excess_win": _agg_excess_on(df, ["jockey_clean", "surface_clean"], "excess_win", 50.0, EXCESS_RATE_CLIP),
+        "trainer_excess_win": _agg_excess_on(df, ["trainer_clean"], "excess_win", 80.0, TRAINER_EXCESS_CLIP),
+        "trainer_excess_place": _agg_excess_on(df, ["trainer_clean"], "excess_place", 80.0, TRAINER_EXCESS_CLIP),
+        # 新馬戦・血統（父・母父）集計
+        "trainer_shinba_excess_place": _agg_excess_on(shinba_df, ["trainer_clean"], "excess_place", 25.0, TRAINER_EXCESS_CLIP),
+        "jockey_shinba_excess_place": _agg_excess_on(shinba_df, ["jockey_clean"], "excess_place", 25.0, EXCESS_RATE_CLIP),
+        "sire_excess_place": _agg_excess_on(df, ["sire_clean"], "excess_place", 60.0, EXCESS_RATE_CLIP),
+        "sire_surface_excess_place": _agg_excess_on(df, ["sire_clean", "surface_clean"], "excess_place", 40.0, EXCESS_RATE_CLIP),
+        "sire_shinba_excess_place": _agg_excess_on(shinba_df, ["sire_clean"], "excess_place", 20.0, EXCESS_RATE_CLIP),
+        "bms_excess_place": _agg_excess_on(df, ["bms_clean"], "excess_place", 60.0, TRAINER_EXCESS_CLIP),
     }
 
     if "horse_name" in df.columns:
@@ -732,6 +802,16 @@ def create_features(
     data["abs_weight_diff"] = data["weight_diff"].abs()
     data["weight_ratio"] = data["weight_carried"] / data["horse_weight"].clip(lower=350.0, upper=650.0)
 
+    # 新馬戦・馬格・血統（父・母父）の下準備
+    data["is_shinba"] = (
+        data["race_title"].fillna("").astype(str).str.contains("新馬", regex=False).astype(float)
+        if "race_title" in data.columns
+        else 0.0
+    )
+    race_avg_w = data.groupby("race_id")["horse_weight"].transform("mean")
+    data["rel_horse_weight"] = data["horse_weight"] - race_avg_w
+    data = _attach_pedigree_columns(data)
+
     rank_mat = data[["prev1_rank", "prev2_rank", "prev3_rank"]].to_numpy(dtype=float)
     data["past_runs_count"] = np.sum(~np.isnan(rank_mat), axis=1).astype(float)
 
@@ -788,6 +868,28 @@ def create_features(
         data["trainer_excess_win"] = _compute_expanding_bayes_excess(data, ["trainer_clean"], "_ex_w", 80.0, TRAINER_EXCESS_CLIP)
         data["trainer_excess_place"] = _compute_expanding_bayes_excess(data, ["trainer_clean"], "_ex_p", 80.0, TRAINER_EXCESS_CLIP)
 
+        # 血統（父・母父）の超過3着内率（UNKNOWNは0.0固定）
+        sire_ex_p = _compute_expanding_bayes_excess(data, ["sire_clean"], "_ex_p", 60.0, EXCESS_RATE_CLIP)
+        sire_sf_ex_p = _compute_expanding_bayes_excess(data, ["sire_clean", "surface"], "_ex_p", 40.0, EXCESS_RATE_CLIP)
+        bms_ex_p = _compute_expanding_bayes_excess(data, ["bms_clean"], "_ex_p", 60.0, TRAINER_EXCESS_CLIP)
+        data["sire_excess_place"] = np.where(data["sire_clean"] == "UNKNOWN", 0.0, sire_ex_p)
+        data["sire_surface_excess_place"] = np.where(data["sire_clean"] == "UNKNOWN", 0.0, sire_sf_ex_p)
+        data["bms_excess_place"] = np.where(data["bms_clean"] == "UNKNOWN", 0.0, bms_ex_p)
+
+        # 新馬戦限定の超過3着内率（新馬戦以外の行は0.0）
+        sh_mask = data["is_shinba"] > 0.5
+        for col_out, grp_col, pw, clp in (
+            ("trainer_shinba_excess_place", "trainer_clean", 25.0, TRAINER_EXCESS_CLIP),
+            ("jockey_shinba_excess_place", "jockey_clean", 25.0, EXCESS_RATE_CLIP),
+            ("sire_shinba_excess_place", "sire_clean", 20.0, EXCESS_RATE_CLIP),
+        ):
+            data[col_out] = 0.0
+            if sh_mask.any():
+                sh_sub = data.loc[sh_mask].copy()
+                sh_vals = _compute_expanding_bayes_excess(sh_sub, [grp_col], "_ex_p", pw, clp)
+                sh_vals = np.where(sh_sub[grp_col] == "UNKNOWN", 0.0, sh_vals)
+                data.loc[sh_mask, col_out] = sh_vals
+
         j_day = (
             data.groupby(["date", "jockey_clean"], as_index=False)["jockey_excess_win"]
             .first()
@@ -837,6 +939,47 @@ def create_features(
             -TRAINER_EXCESS_CLIP,
             TRAINER_EXCESS_CLIP,
         )
+
+        # 新馬戦・血統特徴量の推論時マッピング
+        t_sh_map = stats_dict.get("trainer_shinba_excess_place", {})
+        j_sh_map = stats_dict.get("jockey_shinba_excess_place", {})
+        s_ep_map = stats_dict.get("sire_excess_place", {})
+        s_sf_map = stats_dict.get("sire_surface_excess_place", {})
+        s_sh_map = stats_dict.get("sire_shinba_excess_place", {})
+        b_ep_map = stats_dict.get("bms_excess_place", {})
+
+        data["trainer_shinba_excess_place"] = np.where(
+            data["is_shinba"] > 0.5,
+            data["trainer_clean"].map(t_sh_map).fillna(0.0).astype(float),
+            0.0,
+        )
+        data["jockey_shinba_excess_place"] = np.where(
+            data["is_shinba"] > 0.5,
+            data["jockey_clean"].map(j_sh_map).fillna(0.0).astype(float),
+            0.0,
+        )
+        data["sire_excess_place"] = np.where(
+            data["sire_clean"] == "UNKNOWN",
+            0.0,
+            data["sire_clean"].map(s_ep_map).fillna(0.0).astype(float),
+        )
+        ss_keys = data["sire_clean"] + "|" + data["surface"]
+        data["sire_surface_excess_place"] = np.where(
+            data["sire_clean"] == "UNKNOWN",
+            0.0,
+            ss_keys.map(s_sf_map).fillna(data["sire_excess_place"]).astype(float),
+        )
+        data["sire_shinba_excess_place"] = np.where(
+            (data["is_shinba"] > 0.5) & (data["sire_clean"] != "UNKNOWN"),
+            data["sire_clean"].map(s_sh_map).fillna(0.0).astype(float),
+            0.0,
+        )
+        data["bms_excess_place"] = np.where(
+            data["bms_clean"] == "UNKNOWN",
+            0.0,
+            data["bms_clean"].map(b_ep_map).fillna(0.0).astype(float),
+        )
+
         prev_ex = np.clip(
             data["prev1_jockey_clean"].map(jew_map).fillna(0.0).astype(float),
             -EXCESS_RATE_CLIP,
@@ -1151,7 +1294,7 @@ def main():
         verbose=-1,
     )
 
-    print("【1/2】単勝モデルを学習中（ローテ・距離増減・コース適性＋騎手バイアス排除）...")
+    print("【1/2】単勝モデルを学習中（新馬戦・血統・ローテ・コース適性＋騎手バイアス排除）...")
     win_model = lgb.LGBMClassifier(**lgbm_params)
     win_model.fit(
         X_train[HORSE_FEATURE_COLS],
