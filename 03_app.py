@@ -1306,6 +1306,9 @@ with tab_main:
                     st.session_state["selected_detail_horse"] = u_t
                     sel_detail_h = u_t
 
+has_result = ("actual_rank" in df_view.columns) and df_view["actual_rank"].notna().any()
+        rank_th = "<th>着順</th>" if has_result else ""
+
         table_rows_html = []
         for _, r in df_view.iterrows():
             ai_rank = int(r["ai_rank"])
@@ -1313,7 +1316,29 @@ with tab_main:
             umaban = int(r["horse_num"])
             is_sel_row = (sel_detail_h is not None and int(sel_detail_h) == umaban)
 
-            base_row_cls = "row-rank-1" if ai_rank == 1 else ("row-rank-2" if ai_rank == 2 else ("row-rank-3" if ai_rank == 3 else ""))
+            rank_td = ""
+            row_bg_style = ""
+            if has_result:
+                ar = r.get("actual_rank", np.nan)
+                if pd.notna(ar):
+                    ar_i = int(ar)
+                    if ar_i == 1:
+                        rank_td = '<td style="text-align:center; font-size:1.15rem;">🥇</td>'
+                        row_bg_style = ' style="background-color:#ffeef0;"'
+                    elif ar_i == 2:
+                        rank_td = '<td style="text-align:center; font-size:1.15rem;">🥈</td>'
+                        row_bg_style = ' style="background-color:#fff5e6;"'
+                    elif ar_i == 3:
+                        rank_td = '<td style="text-align:center; font-size:1.15rem;">🥉</td>'
+                        row_bg_style = ' style="background-color:#e8f7ff;"'
+                    else:
+                        rank_td = f'<td style="text-align:center; color:#64748b; font-weight:700;">{ar_i}着</td>'
+                else:
+                    rank_td = '<td style="text-align:center; color:#94a3b8;">-</td>'
+                base_row_cls = ""
+            else:
+                base_row_cls = "row-rank-1" if ai_rank == 1 else ("row-rank-2" if ai_rank == 2 else ("row-rank-3" if ai_rank == 3 else ""))
+
             row_cls = f"{base_row_cls} row-selected".strip() if is_sel_row else base_row_cls
 
             ability = float(r["ability_score"])
@@ -1334,7 +1359,8 @@ with tab_main:
             jock_esc = html.escape(str(r["jockey_id"]))
 
             row_str = (
-                f'<tr class="{row_cls}">'
+                f'<tr class="{row_cls}"{row_bg_style}>'
+                f'{rank_td}'
                 f'<td><div class="pop-tag">{int(r["popularity"])}人気</div><div class="odds-val">{float(r["win_odds"]):.1f}</div></td>'
                 f'<td style="font-weight:800;">{ai_rank}</td>'
                 f'<td><span class="waku-badge waku-{waku}">{umaban}</span></td>'
@@ -1358,6 +1384,7 @@ with tab_main:
         shutuba_html = (
             '<div class="shutuba-wrapper"><table class="shutuba-table">'
             '<thead><tr>'
+            f'{rank_th}'
             '<th>単勝オッズ ▼</th><th>AI順位 ▼</th><th>馬番</th><th>印</th>'
             '<th style="text-align:left; padding-left:10px;">馬名 / 騎手 ▼</th>'
             '<th>シグナル</th><th>信頼度</th><th>能力値 ▼</th>'

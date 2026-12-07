@@ -410,11 +410,43 @@ def _fetch_real_odds_api(session: requests.Session, race_id: str) -> dict:
     return out
 
 
+def _fetch_race_result_ranks(session: requests.Session, race_id: str) -> dict[int, int]:
+    """
+    レース結果確定後であれば result.html から {馬番: 着順} の辞書を取得する。
+    未発走・未確定の場合は空辞書を返す。
+    """
+    url = f"https://race.netkeiba.com/race/result.html?race_id={race_id}"
+    try:
+        html_text = _fetch_html(
+            session,
+            url,
+            timeout=8,
+            referer=f"https://race.netkeiba.com/race/shutuba.html?race_id={race_id}",
+        )
+    except Exception:
+        return {}
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    table = soup.select_one("table#All_Result_Table, table.RaceTable01")
+    if not table:
+        return {}
+
+    rank_map: dict[int, int] = {}
+    for tr in table.select("tr.HorseList, tbody tr"):
+        rank_el = tr.select_one("td.Result_Num div.Rank, td.Result_Num")
+        uma_el = tr.select_one("td.Num.Txt_C div, td.Num.Txt_C")
+        if not rank_el or not uma_el:
+            continue
+        r_txt = re.sub(r"\D", "", rank_el.get_text(strip=True))
+        u_txt = re.sub(r"\D", "", uma_el.get_text(strip=True))
+        if r_txt.isdigit() and u_txt.isdigit():
+            rank_map[int(u_txt)] = int(r_txt)
+    return rank_map
+
+
 def fetch_shutuba_and_odds(race_id: str, date_str: str) -> dict:
     """
-    指定レースの出馬表（過去走含む）と全券種オッズを取得する。
-    ・まず shutuba_past.html から出馬表＋過去5走を一括取得。
-    ・過去走が欠損した馬がいれば db.netkeiba.com の個別成績ページから自動補完する。
+    指定レースの出馬表（過去走含む）と全券種オッズ、および確定済みの場合は着順を取得する。
     """
     session = _create_session()
     past_url = f"https://race.netkeiba.com/race/shutuba_past.html?race_id={race_id}"
@@ -607,6 +639,10 @@ def fetch_shutuba_and_odds(race_id: str, date_str: str) -> dict:
     if not shutuba_df.empty:
         shutuba_df = shutuba_df.drop_duplicates(subset=["horse_num"], keep="first")
         shutuba_df = shutuba_df.sort_values("horse_num").reset_index(drop=True)
+
+        # レース終了済みなら確定着順を取得して列に追加
+        result_ranks = _fetch_race_result_ranks(session, race_id)
+        shutuba_df["actual_rank"] = shutuba_df["horse_num"].map(result_ranks)
 
     return {
         "shutuba_df": shutuba_df,
