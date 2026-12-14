@@ -1,21 +1,21 @@
 {
-  "ai_weight": 0.75,
+  "ai_weight": 0.7,
   "place_blend": 0.65,
   "max_axis_odds": 15.0,
   "ev_threshold": 1.05,
   "backtest_summary": {
-    "ai_weight": 0.75,
+    "ai_weight": 0.7,
     "place_blend": 0.65,
     "max_axis_odds": 15.0,
     "ev_threshold": 1.05,
     "n_races": 846,
-    "axis_place_rate": 55.6,
-    "win_bets": 0,
-    "win_hit_rate": 0.0,
-    "win_roi": 0.0,
-    "trio_hit_rate": 17.1,
-    "trio_roi": 17139.5,
-    "composite_score": 7736.95
+    "axis_place_rate": 62.5,
+    "win_bets": 1424,
+    "win_hit_rate": 5.5,
+    "win_roi": 79.4,
+    "trio_hit_rate": 18.2,
+    "trio_roi": 73.3,
+    "composite_score": 87.33
   },
   "baseline_summary": {
     "ai_weight": 0.8,
@@ -23,13 +23,13 @@
     "max_axis_odds": 25.0,
     "ev_threshold": 1.15,
     "n_races": 846,
-    "axis_place_rate": 54.9,
-    "win_bets": 0,
-    "win_hit_rate": 0.0,
-    "win_roi": 0.0,
-    "trio_hit_rate": 16.9,
-    "trio_roi": 16903.1,
-    "composite_score": 7630.24
+    "axis_place_rate": 61.0,
+    "win_bets": 1355,
+    "win_hit_rate": 4.9,
+    "win_roi": 75.7,
+    "trio_hit_rate": 17.1,
+    "trio_roi": 66.4,
+    "composite_score": 81.91
   },
   "user_history_summary": {
     "has_data": false,
