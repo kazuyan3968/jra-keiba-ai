@@ -39,7 +39,7 @@ spec_tracker = spec_from_file_location("bet_tracker", "07_bet_tracker.py")
 bet_tracker = module_from_spec(spec_tracker)
 spec_tracker.loader.exec_module(bet_tracker)
 
-st.set_page_config(page_title="KAZUYAN AI | 期待値＆買い目シミュレーター", layout="wide")
+st.set_page_config(page_title="ウマゴリズム | 期待値＆買い目シミュレーター", layout="wide")
 
 # ==============================================================================
 # カスタムCSS
@@ -196,7 +196,6 @@ div[data-testid="stHorizontalBlock"]:has(button[key*="frag_pick_h_"]) {
     min-height: 0px !important;
     overflow: hidden !important;
     opacity: 0 !important;
-    pointer-events: none !important;
     margin: 0 !important;
     padding: 0 !important;
 }
@@ -370,6 +369,39 @@ def load_tuned_strategy(cfg_mtime: float) -> dict:
         }
     except Exception:
         return default_cfg
+
+
+def get_effective_ai_weight(
+    base_weight: float,
+    race_title: str,
+    surface: str = "",
+    auto_adjust: bool = True,
+) -> tuple[float, str]:
+    """
+    レース種別に応じて AI独自度 (ai_weight) を自動補正する。
+    戻り値: (適用するai_weight, 画面表示用の補正ラベル)
+    """
+    w = float(base_weight)
+    if not auto_adjust:
+        return w, ""
+
+    title = str(race_title or "").strip()
+    surf = str(surface or "").strip()
+
+    if "新馬" in title:
+        eff_w = min(w, 0.30)
+        return eff_w, "新馬戦補正"
+    if "未勝利" in title:
+        eff_w = min(w, 0.30)
+        return eff_w, "未勝利補正"
+    if "障" in surf or "障害" in title:
+        eff_w = min(w, 0.45)
+        return eff_w, "障害戦補正"
+
+    eff_w = min(w, 0.45)
+    if eff_w < w - 1e-6:
+        return eff_w, "条件戦補正"
+    return w, ""
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -627,10 +659,14 @@ selected_style_mode = style_map[style_label]
 
 ai_weight = st.sidebar.slider(
     "AI独自度（低いほど実オッズの実力評価を加味）",
-    min_value=0.40,
+    min_value=0.20,
     max_value=1.00,
-    value=float(np.clip(tuned_cfg.get("ai_weight", 0.75), 0.40, 1.00)),
+    value=float(np.clip(tuned_cfg.get("ai_weight", 0.75), 0.20, 1.00)),
     step=0.05,
+)
+auto_adjust_weight = st.sidebar.checkbox(
+    "レース種別に応じてAI独自度を自動補正（新馬・未勝利など）",
+    value=True,
 )
 exclude_fav1 = st.sidebar.checkbox("単勝1番人気を軸・BOXから除外", value=False)
 
@@ -652,13 +688,31 @@ pair_odds_df = st.session_state.get("auto_pair_odds_df")
 exacta_odds_df = st.session_state.get("auto_exacta_odds_df")
 trio_odds_df = st.session_state.get("auto_trio_odds_df")
 
+# レース種別に応じた AI独自度の自動補正
+cur_race_title = (
+    str(race_df.iloc[0]["race_title"]).strip()
+    if len(race_df) > 0 and "race_title" in race_df.columns and pd.notna(race_df.iloc[0]["race_title"])
+    else ""
+)
+cur_race_surface = (
+    str(race_df.iloc[0]["surface"]).strip()
+    if len(race_df) > 0 and "surface" in race_df.columns and pd.notna(race_df.iloc[0]["surface"])
+    else ""
+)
+eff_ai_weight, weight_note = get_effective_ai_weight(
+    base_weight=ai_weight,
+    race_title=cur_race_title,
+    surface=cur_race_surface,
+    auto_adjust=auto_adjust_weight,
+)
+
 # 1. 単勝予測確率の算出（キャリブレーション補正済み＋市場オッズブレンド）
 ai_pure_prob = train_model.predict_calibrated_win_probs(race_df, artifact)
 
 mkt_raw = 0.80 / np.clip(race_df["win_odds"].to_numpy(dtype=float), 1.1, 500.0)
 mkt_prob = mkt_raw / mkt_raw.sum()
 
-blended_prob = (ai_weight * ai_pure_prob) + ((1.0 - ai_weight) * mkt_prob)
+blended_prob = (eff_ai_weight * ai_pure_prob) + ((1.0 - eff_ai_weight) * mkt_prob)
 race_df["win_prob"] = blended_prob / blended_prob.sum()
 
 # 2. ハービル公式 ＋ 3着内（複勝）モデルのブレンド算出
@@ -780,13 +834,19 @@ data_pill_cls = "nav-pill-real" if train_status["is_real"] else "nav-pill-warn"
 style_short_badge = style_label.split("（")[0]
 badge_esc = html.escape(train_status["badge"])
 style_esc = html.escape(style_short_badge)
+weight_badge_txt = (
+    f"AI独自度: {int(eff_ai_weight * 100)}%（{weight_note}）"
+    if weight_note
+    else f"AI独自度: {int(eff_ai_weight * 100)}%"
+)
+weight_badge_esc = html.escape(weight_badge_txt)
 navbar_html = (
     '<div class="top-navbar">'
-    '<div class="brand">KAZUYAN AI</div>'
+    '<div class="brand">ウマゴリズム</div>'
     '<div class="nav-badges">'
     f'<span class="{data_pill_cls}">{badge_esc}</span>'
     f'<span class="nav-pill">方針: {style_esc}</span>'
-    f'<span class="nav-pill">AI独自度: {int(ai_weight * 100)}%</span>'
+    f'<span class="nav-pill">{weight_badge_esc}</span>'
     '</div>'
     '</div>'
 )
@@ -1425,7 +1485,7 @@ with tab_main:
                     const hidePickRow = () => {
                         const btns = doc.querySelectorAll('button');
                         for (const b of btns) {
-                            const txt = (b.innerText || '').trim();
+                            const txt = (b.textContent || '').replace(/\\s+/g, '');
                             if (txt.startsWith('PICK_H_')) {
                                 const row = b.closest('div[data-testid="stHorizontalBlock"]');
                                 if (row) {
@@ -1442,8 +1502,8 @@ with tab_main:
                     hidePickRow();
                     setTimeout(hidePickRow, 150);
 
-                    if (!doc.__kazuyanHorseClickBound) {
-                        doc.__kazuyanHorseClickBound = true;
+                    if (!doc.__umagorithmHorseClickBoundV2) {
+                        doc.__umagorithmHorseClickBoundV2 = true;
                         doc.addEventListener('click', function(e) {
                             const link = e.target.closest('a.horse-link[data-horse]');
                             if (!link) return;
@@ -1453,7 +1513,8 @@ with tab_main:
                             const targetLabel = 'PICK_H_' + hNum;
                             const buttons = doc.querySelectorAll('button');
                             for (const btn of buttons) {
-                                if (btn.innerText && btn.innerText.trim() === targetLabel) {
+                                const txt = (btn.textContent || '').replace(/\\s+/g, '');
+                                if (txt === targetLabel) {
                                     btn.click();
                                     break;
                                 }
@@ -1502,7 +1563,7 @@ with tab_win5:
         category_maps=category_maps,
         train_model=train_model,
         shutuba_scraper=shutuba_scraper,
-        ai_weight=ai_weight,
+        ai_weight=eff_ai_weight,
         selected_style_mode=selected_style_mode,
         exclude_fav1=exclude_fav1,
         style_short_badge=style_short_badge,
@@ -1518,7 +1579,7 @@ with tab_pickup:
         artifact=artifact,
         train_model=train_model,
         shutuba_scraper=shutuba_scraper,
-        ai_weight=ai_weight,
+        ai_weight=eff_ai_weight,
         place_blend=float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0)),
         selected_style_mode=selected_style_mode,
         exclude_fav1=exclude_fav1,
@@ -1552,7 +1613,7 @@ with tab_stats:
             st.download_button(
                 label="戦績履歴CSVをダウンロード",
                 data=hist_df.to_csv(index=False).encode("utf-8-sig"),
-                file_name="kazuyan_ai_bet_history.csv",
+                file_name="umagorithm_bet_history.csv",
                 mime="text/csv",
                 width="stretch",
             )
@@ -1722,7 +1783,7 @@ with tab_help:
     t_detail_esc = html.escape(train_status["detail"])
     help_html_1 = (
         '<div class="help-card">'
-        '<h4>1. KAZUYAN AI モデルと学習データの状態</h4>'
+        '<h4>1. ウマゴリズム モデルと学習データの状態</h4>'
         f'<p style="margin-bottom:8px;"><strong>ステータス：</strong> {t_badge_esc}</p>'
         f'<p style="color:#475569; margin-bottom:0;">{t_detail_esc}</p>'
         '</div>'
@@ -1746,7 +1807,7 @@ with tab_help:
         '<tr><td><strong>標準バランス（初期設定）</strong></td><td>3着内モデルと単勝モデルを組み合わせ、3着内率トップの安定軸から期待値の高い相手を絡める王道スタイルです。</td></tr>'
         '<tr><td><strong>堅実重視（的中率優先）</strong></td><td>軸・相手ともに3着内率上位馬に限定し、的中率を最優先します。</td></tr>'
         '<tr><td><strong>穴狙い特化（高配当EV優先）</strong></td><td>相手候補で期待値（EV）の大きさを優先して高配当を狙います。</td></tr>'
-        '<tr><td><strong>AI独自度＆バックテスト自動最適化</strong></td><td>08_backtest_and_tune.py を実行すると、未知レースの実績照合結果から最適なAI独自度・3着内モデル比重・軸オッズ上限が自動適用されます。</td></tr>'
+        '<tr><td><strong>AI独自度＆レース種別自動補正</strong></td><td>新馬戦・未勝利戦など過去走情報が少ないレースではAI独自度を自動で抑え（30%）、実オッズの評価を厚めに加味することで的中率のブレを防ぎます。</td></tr>'
         '</tbody>'
         '</table>'
         '</div>'
