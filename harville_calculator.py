@@ -282,6 +282,7 @@ def build_budget_mode_tickets(
     """
     300円 / 500円 / 2000円の各買い目モードを自動構築する。
     ・500円モード：3連複フォーメーション 1頭(◎) - 2頭(○▲) - 4頭(○▲△☆) ＝ 計5点
+    ・大穴EVの過大評価を防ぐため、相手選定時のEV評価に上限キャップと3着内率足切りを適用。
     ・想定払戻はすべてJRA仕様の10円単位に丸める。
     """
     df_h = horses_df.copy()
@@ -300,29 +301,35 @@ def build_budget_mode_tickets(
     cand_h = cand_h.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False]).reset_index(drop=True)
 
     # --- 1. フォーメーション各枠の選定（◎ / ○▲ / △☆） ---
-    # 1列目（◎）：3着内率最優先の大黒柱
+    # 1列目（◎）：3着内率最優先の大黒柱（初障害馬は可能なら軸から外し相手止まりにする）
     safe_c1 = cand_h[cand_h["win_odds"] <= float(max_axis_odds)].copy()
     if safe_c1.empty:
         safe_c1 = cand_h[cand_h["win_odds"] <= 50.0].copy()
     if safe_c1.empty:
         safe_c1 = cand_h.copy()
 
+    if "is_first_hurdle" in safe_c1.columns:
+        non_first_h = safe_c1[pd.to_numeric(safe_c1["is_first_hurdle"], errors="coerce").fillna(0.0) < 0.5]
+        if not non_first_h.empty:
+            safe_c1 = non_first_h.copy()
+
     if style_mode == "upset":
-        safe_c1["_c1_sc"] = (safe_c1["pred_place_pct"].clip(1.0, 95.0) ** 0.85) * (safe_c1["win_ev"].clip(0.4, 2.5) ** 0.35)
+        safe_c1["_c1_sc"] = (safe_c1["pred_place_pct"].clip(1.0, 95.0) ** 0.85) * (safe_c1["win_ev"].clip(0.4, 1.80) ** 0.35)
         col1_nums = safe_c1.sort_values(["_c1_sc", "pred_place_pct"], ascending=[False, False])["horse_num"].head(1).astype(int).tolist()
     else:
         col1_nums = safe_c1.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False])["horse_num"].head(1).astype(int).tolist()
 
-    # 2列目（○・▲）：残りの馬から「実力×期待値」バランス上位2頭
+    # 2列目（○・▲）：残りの馬から「実力×期待値」バランス上位2頭（EV上限キャップ 1.50 / upset時は 1.80）
     rem_for_c2 = cand_h[~cand_h["horse_num"].isin(col1_nums)].copy()
     pl2 = rem_for_c2["pred_place_pct"].clip(1.0, 95.0)
-    ev2 = rem_for_c2["win_ev"].clip(0.35, 2.50)
+    ev2_cap = 1.80 if style_mode == "upset" else 1.50
+    ev2 = rem_for_c2["win_ev"].clip(0.35, ev2_cap)
     if style_mode == "solid":
         rem_for_c2["_c2_sc"] = (pl2 ** 1.00) * (ev2 ** 0.15)
     elif style_mode == "upset":
-        rem_for_c2["_c2_sc"] = (pl2 ** 0.65) * (ev2 ** 0.75)
+        rem_for_c2["_c2_sc"] = (pl2 ** 0.65) * (ev2 ** 0.70)
     else:
-        rem_for_c2["_c2_sc"] = (pl2 ** 0.85) * (ev2 ** 0.45)
+        rem_for_c2["_c2_sc"] = (pl2 ** 0.85) * (ev2 ** 0.40)
 
     col2_nums = (
         rem_for_c2.sort_values(["_c2_sc", "pred_place_pct"], ascending=[False, False])["horse_num"]
@@ -343,12 +350,20 @@ def build_budget_mode_tickets(
 
         rem_star = rem_for_c3[rem_for_c3["horse_num"] != solid_pick].copy()
         if not rem_star.empty:
-            # ☆：高配当狙いのEV上位1頭（極端な無印大穴を避けるため3着内率も加味）
+            # ☆：中穴EV枠（3着内率18%以上の実力帯を優先し、EV評価は上限1.50/upset時1.80でキャップ）
             if style_mode == "solid":
                 rem_star["_star_sc"] = rem_star["pred_place_pct"]
+                star_pool = rem_star
             else:
-                rem_star["_star_sc"] = (rem_star["pred_place_pct"].clip(1.0, 95.0) ** 0.55) * (rem_star["win_ev"].clip(0.35, 3.0) ** 0.85)
-            star_pick = int(rem_star.sort_values("_star_sc", ascending=False).iloc[0]["horse_num"])
+                star_min_place = 14.0 if style_mode == "upset" else 18.0
+                star_ev_cap = 1.80 if style_mode == "upset" else 1.50
+                viable_star = rem_star[rem_star["pred_place_pct"] >= star_min_place].copy()
+                star_pool = viable_star if not viable_star.empty else rem_star.copy()
+                star_pool["_star_sc"] = (
+                    (star_pool["pred_place_pct"].clip(1.0, 95.0) ** 0.75)
+                    * (star_pool["win_ev"].clip(0.35, star_ev_cap) ** 0.55)
+                )
+            star_pick = int(star_pool.sort_values(["_star_sc", "pred_place_pct"], ascending=[False, False]).iloc[0]["horse_num"])
             extra_c3_nums.append(star_pick)
 
     # 3列目（○・▲・△・☆ の4頭）
@@ -437,11 +452,11 @@ def build_budget_mode_tickets(
     pool_df = pd.DataFrame(pool_rows)
     if not pool_df.empty:
         if style_mode == "solid":
-            pool_df["_rank_sc"] = (pool_df["的中率(%)"].clip(0.5, 95.0) ** 1.1) * (pool_df["期待値(EV)"].clip(0.3, 3.0) ** 0.35)
+            pool_df["_rank_sc"] = (pool_df["的中率(%)"].clip(0.5, 95.0) ** 1.1) * (pool_df["期待値(EV)"].clip(0.3, 2.0) ** 0.35)
         elif style_mode == "upset":
-            pool_df["_rank_sc"] = (pool_df["的中率(%)"].clip(0.5, 95.0) ** 0.45) * (pool_df["期待値(EV)"].clip(0.3, 4.0) ** 1.15)
+            pool_df["_rank_sc"] = (pool_df["的中率(%)"].clip(0.5, 95.0) ** 0.50) * (pool_df["期待値(EV)"].clip(0.3, 2.5) ** 1.05)
         else:
-            pool_df["_rank_sc"] = (pool_df["的中率(%)"].clip(0.5, 95.0) ** 0.75) * (pool_df["期待値(EV)"].clip(0.3, 3.5) ** 0.75)
+            pool_df["_rank_sc"] = (pool_df["的中率(%)"].clip(0.5, 95.0) ** 0.80) * (pool_df["期待値(EV)"].clip(0.3, 2.0) ** 0.65)
         df_300 = pool_df.sort_values("_rank_sc", ascending=False).head(3).drop(columns=["_rank_sc"]).reset_index(drop=True)
     else:
         df_300 = pd.DataFrame(columns=["券種", "組み合わせ", "対象馬名", "オッズ", "的中率(%)", "期待値(EV)", "購入額(円)", "想定払戻(円)"])
