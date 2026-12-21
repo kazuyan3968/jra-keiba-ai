@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import importlib
 from importlib.util import module_from_spec, spec_from_file_location
 import html
@@ -13,11 +13,13 @@ import harville_calculator
 import win5_engine
 import horse_detail_view
 import pickup_races_view
+import race_list_view
 
 importlib.reload(harville_calculator)
 importlib.reload(win5_engine)
 importlib.reload(horse_detail_view)
 importlib.reload(pickup_races_view)
+importlib.reload(race_list_view)
 from harville_calculator import (
     build_budget_mode_tickets,
     calculate_exacta_probabilities,
@@ -160,8 +162,49 @@ div[data-testid="stDeployButton"] { display: none; }
 }
 .ring-orange { border: 3.5px solid #f59e0b; }
 .ring-green { border: 3.5px solid #10b981; }
+.ring-red { border: 3.5px solid #ef4444; }
+.ring-blue { border: 3.5px solid #60a5fa; }
+.ring-slate { border: 3.5px solid #94a3b8; }
 .ring-num-orange { font-size: 1.2rem; font-weight: 800; color: #fbbf24; line-height: 1.1; }
 .ring-num-green { font-size: 1.2rem; font-weight: 800; color: #34d399; line-height: 1.1; }
+.ring-num-red { font-size: 1.2rem; font-weight: 900; color: #f87171; line-height: 1.1; }
+.ring-num-blue { font-size: 1.2rem; font-weight: 900; color: #93c5fd; line-height: 1.1; }
+.ring-num-slate { font-size: 1.2rem; font-weight: 800; color: #cbd5e1; line-height: 1.1; }
+
+/* トップページ切替タブバー（Pythonステート管理で確実遷移） */
+.main-tab-zone + div[data-testid="stHorizontalBlock"] {
+    gap: 6px !important;
+    margin-bottom: 12px !important;
+    border-bottom: 2px solid #cbd5e1;
+    padding-bottom: 8px;
+}
+.main-tab-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button {
+    min-height: 40px !important;
+    height: 40px !important;
+    border-radius: 9px !important;
+    padding: 4px 8px !important;
+    transition: all 0.12s ease-in-out !important;
+}
+.main-tab-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="primary"] {
+    background: linear-gradient(135deg, #192442 0%, #4a154b 100%) !important;
+    border: 1.5px solid #4a154b !important;
+    color: #ffffff !important;
+    box-shadow: 0 2px 8px rgba(74, 21, 75, 0.25) !important;
+}
+.main-tab-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="secondary"] {
+    background-color: #ffffff !important;
+    border: 1.5px solid #cbd5e1 !important;
+    color: #334155 !important;
+}
+.main-tab-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="secondary"]:hover {
+    border-color: #192442 !important;
+    background-color: #f1f5f9 !important;
+}
+.main-tab-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button p {
+    font-size: 0.88rem !important;
+    font-weight: 800 !important;
+    white-space: nowrap !important;
+}
 .ring-label { font-size: 0.68rem; color: #f8fafc; margin-top: 2px; }
 
 .mode-btn-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button {
@@ -295,6 +338,19 @@ div[data-testid="stHorizontalBlock"]:has(button[key*="frag_pick_h_"]) {
 
 /* スマホ表示時のボタン横並び・グリッド化 */
 @media (max-width: 768px) {
+    .main-tab-zone + div[data-testid="stHorizontalBlock"] {
+        display: grid !important;
+        grid-template-columns: repeat(3, 1fr) !important;
+        gap: 6px !important;
+    }
+    .main-tab-zone + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
+        width: 100% !important;
+        min-width: 0 !important;
+        flex: unset !important;
+    }
+    .main-tab-zone + div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button p {
+        font-size: 0.76rem !important;
+    }
     /* 会場ボタン（中山・中京・阪神・最新更新）を横並び */
     .venue-nav-zone + div[data-testid="stHorizontalBlock"] {
         display: grid !important;
@@ -379,6 +435,8 @@ def get_effective_ai_weight(
 ) -> tuple[float, str]:
     """
     レース種別に応じて AI独自度 (ai_weight) を自動補正する。
+    ・1,705レース検証および実戦結果に基づき、後半に集中する重賞・OP・特別戦や
+      上級条件戦ほど市場オッズの比重を高めて大崩れを防ぐ。
     戻り値: (適用するai_weight, 画面表示用の補正ラベル)
     """
     w = float(base_weight)
@@ -388,17 +446,37 @@ def get_effective_ai_weight(
     title = str(race_title or "").strip()
     surf = str(surface or "").strip()
 
+    if "障" in surf or "障害" in title:
+        eff_w = min(w, 0.35)
+        return eff_w, "障害戦補正"
     if "新馬" in title:
         eff_w = min(w, 0.30)
         return eff_w, "新馬戦補正"
     if "未勝利" in title:
         eff_w = min(w, 0.30)
         return eff_w, "未勝利補正"
-    if "障" in surf or "障害" in title:
-        eff_w = min(w, 0.45)
-        return eff_w, "障害戦補正"
 
-    eff_w = min(w, 0.45)
+    # 重賞（G1〜G3）・OP・L・ハンデ戦：市場情報の価値が非常に高いため25%上限
+    if re.search(
+        r"[\(（\[]\s*(?:J\.?\s*)?G\s*[123ⅠⅡⅢI]\s*[\)）\]]|[\(（\[]\s*L\s*[\)）\]]|リステッド|オープン|\(OP\)|ハンデ",
+        title,
+        re.IGNORECASE,
+    ):
+        eff_w = min(w, 0.25)
+        return eff_w, "重賞・OP補正"
+
+    # 特別戦（9〜12Rの〇〇S・〇〇特別・〇〇賞・〇〇杯）：25%上限
+    if re.search(r"(?:特別|ステークス|賞|杯|S)$", title):
+        eff_w = min(w, 0.25)
+        return eff_w, "特別戦補正"
+
+    # 2勝・3勝クラス：30%上限
+    if ("2勝" in title) or ("3勝" in title):
+        eff_w = min(w, 0.30)
+        return eff_w, "上級条件補正"
+
+    # 1勝クラス・その他条件戦：35%上限
+    eff_w = min(w, 0.35)
     if eff_w < w - 1e-6:
         return eff_w, "条件戦補正"
     return w, ""
@@ -412,6 +490,31 @@ def _cached_fetch_race_list(date_str: str) -> list[dict]:
 @st.cache_data(ttl=180, show_spinner=False)
 def _cached_fetch_shutuba_and_odds(race_id: str, date_str: str) -> dict:
     return shutuba_scraper.fetch_shutuba_and_odds(race_id=race_id, date_str=date_str)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_find_nearest_race_day(base_date_str: str) -> tuple[str, list[dict]]:
+    """指定日にJRA開催があればその日を、なければ直近の開催日を自動検出して返す"""
+    try:
+        base_dt = datetime.strptime(str(base_date_str)[:10], "%Y-%m-%d").date()
+    except Exception:
+        base_dt = date.today()
+
+    # 木・金曜は週末の出馬表公開を優先確認、それ以外は直前の土日開催を優先確認
+    if base_dt.weekday() in (3, 4):
+        offsets = [0, 1, 2, -1, -2, -3, -4, -5, -6, -7]
+    else:
+        offsets = [0, -1, -2, -3, -4, -5, -6, -7, 1, 2]
+
+    for off in offsets:
+        cand_s = (base_dt + timedelta(days=off)).strftime("%Y-%m-%d")
+        try:
+            races = shutuba_scraper.fetch_race_list_by_date(cand_s)
+            if races:
+                return cand_s, races
+        except Exception:
+            continue
+    return base_dt.strftime("%Y-%m-%d"), []
 
 
 @st.cache_data(ttl=30)
@@ -470,9 +573,13 @@ def load_race_into_session(
     date_str: str,
     force_refresh: bool = False,
     keep_detail_horse: bool = False,
+    preloaded_bundle: dict | None = None,
+    switch_to_main: bool = False,
 ):
     """指定されたレースの出馬表と全オッズを取得してセッションに反映"""
-    if force_refresh:
+    if preloaded_bundle is not None and not force_refresh:
+        bundle = preloaded_bundle
+    elif force_refresh:
         _cached_fetch_shutuba_and_odds.clear()
         bundle = shutuba_scraper.fetch_shutuba_and_odds(
             race_id=race_item["race_id"],
@@ -483,6 +590,9 @@ def load_race_into_session(
             race_id=race_item["race_id"],
             date_str=date_str,
         )
+    rl_cache_day = st.session_state.setdefault("rl_bundle_cache", {}).setdefault(str(date_str)[:10], {})
+    rl_cache_day[str(race_item["race_id"])] = bundle
+    race_list_view.store_shared_bundle(date_str, str(race_item["race_id"]), bundle)
     scraped_df = bundle["shutuba_df"].copy()
     os.makedirs("data", exist_ok=True)
     scraped_df.to_csv("data/upcoming_race.csv", index=False)
@@ -500,6 +610,9 @@ def load_race_into_session(
     )
     if not keep_detail_horse:
         st.session_state["selected_detail_horse"] = None
+    if switch_to_main:
+        st.session_state["active_tab"] = "レース予想・買い目"
+        st.session_state["scroll_to_top"] = True
 
 
 def _detect_banner_grade_style(race_title: str, is_hurdle: bool = False) -> tuple[str, str]:
@@ -579,6 +692,26 @@ tuned_mtime = os.path.getmtime(tuned_path) if os.path.exists(tuned_path) else 0.
 tuned_cfg = load_tuned_strategy(tuned_mtime)
 
 # ==============================================================================
+# 起動時自動ロード：直近のJRA開催日を自動検出して全レース一覧をセット
+# ==============================================================================
+if not st.session_state.get("auto_boot_done"):
+    today_s = date.today().strftime("%Y-%m-%d")
+    with st.spinner("直近のJRA開催レースを自動検索中..."):
+        try:
+            boot_date, boot_races = _cached_find_nearest_race_day(today_s)
+            st.session_state["fetched_race_date"] = boot_date
+            st.session_state["fetched_race_list"] = boot_races
+            st.session_state["last_sidebar_date"] = boot_date
+            if boot_races:
+                venues_b = list(dict.fromkeys(r["venue"] for r in boot_races))
+                st.session_state["rl_selected_venue"] = venues_b[0]
+        except Exception:
+            st.session_state["fetched_race_date"] = today_s
+            st.session_state["fetched_race_list"] = []
+            st.session_state["last_sidebar_date"] = today_s
+    st.session_state["auto_boot_done"] = True
+
+# ==============================================================================
 # サイドバー：開催日＆レース取得・設定
 # ==============================================================================
 st.sidebar.header("1. 開催日・データ取得")
@@ -593,21 +726,33 @@ if st.session_state.get("fetched_race_date"):
 target_date = st.sidebar.date_input("開催日を選択", value=default_date_val)
 target_date_str = target_date.strftime("%Y-%m-%d")
 
-if st.sidebar.button("開催レース一覧を取得", width="stretch"):
-    with st.spinner("開催レース一覧を取得中..."):
+# 開催日を変更したら自動でその日のレース一覧へ切り替え
+if target_date_str != st.session_state.get("last_sidebar_date"):
+    st.session_state["last_sidebar_date"] = target_date_str
+    with st.spinner(f"{target_date_str} の開催レース一覧を取得中..."):
+        try:
+            races_found = _cached_fetch_race_list(target_date_str)
+            st.session_state["fetched_race_list"] = races_found
+            st.session_state["fetched_race_date"] = target_date_str
+            if races_found:
+                venues_avail = list(dict.fromkeys(r["venue"] for r in races_found))
+                st.session_state["rl_selected_venue"] = venues_avail[0]
+        except Exception as e:
+            st.sidebar.error(f"一覧取得エラー: {e}")
+
+if st.sidebar.button("この日のレース一覧を再取得", width="stretch"):
+    with st.spinner("開催レース一覧を再取得中..."):
         try:
             _cached_fetch_race_list.clear()
             races_found = _cached_fetch_race_list(target_date_str)
             st.session_state["fetched_race_list"] = races_found
             st.session_state["fetched_race_date"] = target_date_str
+            st.session_state["last_sidebar_date"] = target_date_str
             if not races_found:
                 st.sidebar.warning("指定日のJRA開催レースが見つかりませんでした。土日祝の日付を指定してください。")
             else:
                 venues_avail = list(dict.fromkeys(r["venue"] for r in races_found))
-                first_v = venues_avail[0]
-                v_races = [r for r in races_found if r["venue"] == first_v]
-                default_r = next((r for r in v_races if r["race_num"] == 11), v_races[0])
-                load_race_into_session(default_r, target_date_str)
+                st.session_state["rl_selected_venue"] = venues_avail[0]
                 st.rerun()
         except Exception as e:
             st.sidebar.error(f"一覧取得エラー: {e}")
@@ -631,6 +776,7 @@ if race_list:
                 load_race_into_session(
                     sel_item,
                     st.session_state.get("fetched_race_date", target_date_str),
+                    switch_to_main=True,
                 )
                 st.rerun()
             except Exception as e:
@@ -666,6 +812,10 @@ ai_weight = st.sidebar.slider(
 )
 auto_adjust_weight = st.sidebar.checkbox(
     "レース種別に応じてAI独自度を自動補正（新馬・未勝利など）",
+    value=True,
+)
+dampen_foreign_jockey = st.sidebar.checkbox(
+    "外国人騎手の人気先行を控えめに補正",
     value=True,
 )
 exclude_fav1 = st.sidebar.checkbox("単勝1番人気を軸・BOXから除外", value=False)
@@ -706,26 +856,15 @@ eff_ai_weight, weight_note = get_effective_ai_weight(
     auto_adjust=auto_adjust_weight,
 )
 
-# 1. 単勝予測確率の算出（キャリブレーション補正済み＋市場オッズブレンド）
-ai_pure_prob = train_model.predict_calibrated_win_probs(race_df, artifact)
-
-mkt_raw = 0.80 / np.clip(race_df["win_odds"].to_numpy(dtype=float), 1.1, 500.0)
-mkt_prob = mkt_raw / mkt_raw.sum()
-
-blended_prob = (eff_ai_weight * ai_pure_prob) + ((1.0 - eff_ai_weight) * mkt_prob)
-race_df["win_prob"] = blended_prob / blended_prob.sum()
-
-# 2. ハービル公式 ＋ 3着内（複勝）モデルのブレンド算出
-race_df = calculate_horse_place_probs(race_df, prob_col="win_prob")
-if hasattr(train_model, "predict_calibrated_place_probs"):
-    ai_place_prob = train_model.predict_calibrated_place_probs(race_df, artifact)
-    if ai_place_prob is not None and len(ai_place_prob) == len(race_df):
-        pl_blend = float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0))
-        harv_pl = race_df["pred_place_pct"].to_numpy(dtype=float) / 100.0
-        merged_pl = (pl_blend * ai_place_prob) + ((1.0 - pl_blend) * harv_pl)
-        target_pl_sum = min(3.0, float(len(race_df)))
-        merged_pl = np.clip(merged_pl * (target_pl_sum / max(merged_pl.sum(), 1e-9)), 0.005, 0.96)
-        race_df["pred_place_pct"] = (merged_pl * 100.0).round(2)
+# 1〜2. 単勝予測確率・2着内率・3着内率の算出（対数線形ブレンド＋外国人騎手人気先行補正）
+race_df = race_list_view.compute_race_probabilities(
+    df_in=race_df,
+    artifact=artifact,
+    train_model=train_model,
+    eff_ai_weight=eff_ai_weight,
+    place_blend=float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0)),
+    dampen_foreign_jockey=dampen_foreign_jockey,
+)
 
 pairs_df = calculate_pair_probabilities(race_df, prob_col="win_prob", pair_odds_df=pair_odds_df)
 exacta_df = calculate_exacta_probabilities(race_df, prob_col="win_prob", exacta_odds_df=exacta_odds_df)
@@ -762,7 +901,7 @@ p_mean = race_df["pred_place_pct"].mean()
 p_std = max(race_df["pred_place_pct"].std(), 1e-6)
 race_df["ability_score"] = np.clip(50.0 + ((race_df["pred_place_pct"] - p_mean) / p_std) * 8.5, 35.0, 78.0).round(1)
 
-# 買い目（500円・2000円モードの軸2頭＆相手5頭）と出走表の並び・印・シグナルを完全一致させる
+# 買い目（3連複フォーメーション1-2-4：◎ / ○▲ / △☆）と出走表の並び・印・シグナルを完全一致させる
 m500_ref = budget_modes["mode_500"]
 score_map = dict(
     zip(
@@ -770,15 +909,18 @@ score_map = dict(
         zip(race_df["pred_place_pct"].astype(float), race_df["pred_win_pct"].astype(float)),
     )
 )
-axis_ordered = [int(h) for h in m500_ref.get("axis", [])]
-foll_ordered = sorted([int(h) for h in m500_ref.get("followers", [])], key=lambda h: score_map.get(h, (0.0, 0.0)), reverse=True)
-used_nums = set(axis_ordered) | set(foll_ordered)
+col1_ordered = [int(h) for h in m500_ref.get("col1", m500_ref.get("axis", []))]
+col2_raw = [int(h) for h in m500_ref.get("col2", []) if int(h) not in col1_ordered]
+col2_ordered = sorted(col2_raw, key=lambda h: score_map.get(h, (0.0, 0.0)), reverse=True)
+used_12 = set(col1_ordered) | set(col2_ordered)
+extra_c3_ordered = [int(h) for h in m500_ref.get("col3", m500_ref.get("followers", [])) if int(h) not in used_12]
+used_nums = used_12 | set(extra_c3_ordered)
 rest_ordered = sorted(
     [int(h) for h in race_df["horse_num"].astype(int).tolist() if int(h) not in used_nums],
     key=lambda h: score_map.get(h, (0.0, 0.0)),
     reverse=True,
 )
-display_order = axis_ordered + foll_ordered + rest_ordered
+display_order = col1_ordered + col2_ordered + extra_c3_ordered + rest_ordered
 order_rank_map = {h: idx for idx, h in enumerate(display_order)}
 
 race_df["_disp_ord"] = race_df["horse_num"].astype(int).map(order_rank_map)
@@ -786,11 +928,9 @@ race_df = race_df.sort_values("_disp_ord", ascending=True).drop(columns=["_disp_
 race_df["ai_rank"] = np.arange(1, len(race_df) + 1)
 
 mark_map: dict[int, str] = {}
-for idx_a, h_a in enumerate(axis_ordered[:2]):
-    mark_map[h_a] = ["◎", "○"][idx_a]
-for idx_f, h_f in enumerate(foll_ordered[:3]):
-    if h_f not in mark_map:
-        mark_map[h_f] = ["▲", "△", "☆"][idx_f]
+top5_marks = ["◎", "○", "▲", "△", "☆"]
+for idx_m, h_m in enumerate((col1_ordered + col2_ordered + extra_c3_ordered)[:5]):
+    mark_map[h_m] = top5_marks[idx_m]
 race_df["印"] = race_df["horse_num"].astype(int).map(lambda h: mark_map.get(h, "--"))
 
 
@@ -852,18 +992,36 @@ navbar_html = (
 )
 st.markdown(navbar_html, unsafe_allow_html=True)
 
-tab_main, tab_pickup, tab_win5, tab_stats, tab_help = st.tabs([
+TAB_OPTIONS = [
+    "レース一覧",
     "レース予想・買い目",
     "本日の勝負レース",
     "WIN5 期待値予想",
     "戦績・回収率",
     "ヘルプ・算出ロジック解説",
-])
+]
+if st.session_state.get("active_tab") not in TAB_OPTIONS:
+    st.session_state["active_tab"] = "レース一覧"
+
+st.markdown('<div class="main-tab-zone"></div>', unsafe_allow_html=True)
+nav_tab_cols = st.columns([0.95, 1.30, 1.20, 1.25, 1.00, 1.45])
+for idx_tb, tb_name in enumerate(TAB_OPTIONS):
+    with nav_tab_cols[idx_tb]:
+        if st.button(
+            tb_name,
+            key=f"main_nav_tab_{idx_tb}",
+            type="primary" if st.session_state["active_tab"] == tb_name else "secondary",
+            width="stretch",
+        ):
+            st.session_state["active_tab"] = tb_name
+            st.rerun()
+
+active_tab = st.session_state["active_tab"]
 
 # ==============================================================================
 # タブ1：メインの予想・買い目画面
 # ==============================================================================
-with tab_main:
+if active_tab == "レース予想・買い目":
     r_info = race_df.iloc[0]
     race_id_str = str(r_info.get("race_id", "202605050811"))
     race_num_int = int(race_id_str[-2:]) if len(race_id_str) >= 2 and race_id_str[-2:].isdigit() else 11
@@ -882,9 +1040,13 @@ with tab_main:
             active_venue = venues_in_day[0]
 
         st.markdown('<div class="venue-nav-zone"></div>', unsafe_allow_html=True)
-        v_cols = st.columns(len(venues_in_day) + 1)
+        v_cols = st.columns(len(venues_in_day) + 2)
+        with v_cols[0]:
+            if st.button("← 一覧", key="btn_back_to_list", type="secondary", width="stretch"):
+                st.session_state["active_tab"] = "レース一覧"
+                st.rerun()
         for idx_v, v_name in enumerate(venues_in_day):
-            with v_cols[idx_v]:
+            with v_cols[idx_v + 1]:
                 is_active_v = (v_name == active_venue)
                 if st.button(
                     v_name,
@@ -1031,6 +1193,21 @@ with tab_main:
 
     max_ev_val = float(race_df["単勝期待値(EV)"].max())
     active_candidates = int((race_df["ai_rank"] <= 6).sum())
+    race_conf_info = race_list_view.evaluate_race_confidence(
+        race_df,
+        raw_title=raw_title_val,
+        is_hurdle=is_hurdle_banner,
+        track_condition=str(r_info.get("track_condition", "良")),
+        surface=raw_surf_str,
+    )
+    rc_grade = race_conf_info["grade"]
+    rc_ring_map = {
+        "S": ("ring-red", "ring-num-red"),
+        "A": ("ring-orange", "ring-num-orange"),
+        "B": ("ring-blue", "ring-num-blue"),
+        "C": ("ring-slate", "ring-num-slate"),
+    }
+    rc_ring_cls, rc_num_cls = rc_ring_map.get(rc_grade, ("ring-slate", "ring-num-slate"))
 
     banner_cls, grade_pill_html = _detect_banner_grade_style(race_title_display, is_hurdle=is_hurdle_banner)
     venue_esc = html.escape(str(r_info["venue"]))
@@ -1057,6 +1234,10 @@ with tab_main:
         '</div>'
         '</div>'
         '<div class="ring-group">'
+        f'<div class="ring-circle {rc_ring_cls}">'
+        f'<span class="{rc_num_cls}">{rc_grade}</span>'
+        '<span class="ring-label">信頼度</span>'
+        '</div>'
         '<div class="ring-circle ring-orange">'
         f'<span class="ring-num-orange">{max_ev_val:.2f}</span>'
         '<span class="ring-label">最高EV</span>'
@@ -1556,7 +1737,7 @@ with tab_main:
 # ==============================================================================
 # タブ2：WIN5 期待値予想ツール
 # ==============================================================================
-with tab_win5:
+elif active_tab == "WIN5 期待値予想":
     win5_engine.render_win5_tab(
         model=model,
         feature_cols=feature_cols,
@@ -1570,9 +1751,51 @@ with tab_win5:
     )
 
 # ==============================================================================
+# タブ：レース一覧（カード形式）
+# ==============================================================================
+elif active_tab == "レース一覧":
+    def _rl_fetch_day_cb():
+        with st.spinner("直近のJRA開催レースを検索中..."):
+            try:
+                _cached_find_nearest_race_day.clear()
+                found_d, races_found = _cached_find_nearest_race_day(target_date_str)
+                st.session_state["fetched_race_list"] = races_found
+                st.session_state["fetched_race_date"] = found_d
+                st.session_state["last_sidebar_date"] = found_d
+                if not races_found:
+                    st.warning("直近のJRA開催レースが見つかりませんでした。左サイドバーから開催日を選択してください。")
+                else:
+                    venues_avail = list(dict.fromkeys(r["venue"] for r in races_found))
+                    st.session_state["rl_selected_venue"] = venues_avail[0]
+                    st.rerun()
+            except Exception as e:
+                st.error(f"一覧取得エラー: {e}")
+
+    race_list_view.render_race_list_tab(
+        fetched_list=st.session_state.get("fetched_race_list", []),
+        date_str=st.session_state.get("fetched_race_date", target_date_str),
+        artifact=artifact,
+        train_model=train_model,
+        shutuba_scraper=shutuba_scraper,
+        base_ai_weight=ai_weight,
+        auto_adjust_weight=auto_adjust_weight,
+        get_effective_ai_weight_cb=get_effective_ai_weight,
+        place_blend=float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0)),
+        selected_style_mode=selected_style_mode,
+        exclude_fav1=exclude_fav1,
+        max_axis_odds=float(tuned_cfg.get("max_axis_odds", 20.0)),
+        ev_threshold=ev_threshold,
+        train_status=train_status,
+        on_select_race_cb=load_race_into_session,
+        on_fetch_day_cb=_rl_fetch_day_cb,
+        model_mtime=model_mtime,
+        dampen_foreign_jockey=dampen_foreign_jockey,
+    )
+
+# ==============================================================================
 # タブ2：本日の勝負レース（競馬新聞風）
 # ==============================================================================
-with tab_pickup:
+elif active_tab == "本日の勝負レース":
     pickup_races_view.render_pickup_races_tab(
         fetched_list=st.session_state.get("fetched_race_list", []),
         date_str=st.session_state.get("fetched_race_date", target_date_str),
@@ -1585,13 +1808,13 @@ with tab_pickup:
         exclude_fav1=exclude_fav1,
         max_axis_odds=float(tuned_cfg.get("max_axis_odds", 20.0)),
         ev_threshold=ev_threshold,
-        on_select_race_cb=load_race_into_session,
+        on_select_race_cb=lambda r_it, d_s, **kw: load_race_into_session(r_it, d_s, switch_to_main=True, **kw),
     )
 
 # ==============================================================================
 # タブ3：戦績・回収率ダッシュボード
 # ==============================================================================
-with tab_stats:
+elif active_tab == "戦績・回収率":
     st.markdown("### 予想買い目の戦績・回収率管理")
 
     hist_df = bet_tracker.load_bet_history()
@@ -1778,7 +2001,7 @@ with tab_stats:
 # ==============================================================================
 # タブ4：ヘルプ・算出ロジック解説画面
 # ==============================================================================
-with tab_help:
+elif active_tab == "ヘルプ・算出ロジック解説":
     t_badge_esc = html.escape(train_status["badge"])
     t_detail_esc = html.escape(train_status["detail"])
     help_html_1 = (
@@ -1836,3 +2059,20 @@ with tab_help:
     )
 
     st.markdown(help_html_1, unsafe_allow_html=True)
+
+# ページ遷移時に画面最上部へスムーズスクロールする
+if st.session_state.pop("scroll_to_top", False):
+    components.html(
+        """
+        <script>
+        (function() {
+            try {
+                window.parent.scrollTo({ top: 0, behavior: 'smooth' });
+                const main = window.parent.document.querySelector('section.main');
+                if (main) main.scrollTo({ top: 0, behavior: 'smooth' });
+            } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )

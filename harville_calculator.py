@@ -319,20 +319,25 @@ def build_budget_mode_tickets(
     else:
         col1_nums = safe_c1.sort_values(["pred_place_pct", "pred_win_pct"], ascending=[False, False])["horse_num"].head(1).astype(int).tolist()
 
-    # 2列目（○・▲）：残りの馬から「実力×期待値」バランス上位2頭（EV上限キャップ 1.50 / upset時は 1.80）
+    # 2列目（○・▲）：実力（3着内率）最優先で上位2頭を選定（大穴EVの割り込みを防止）
     rem_for_c2 = cand_h[~cand_h["horse_num"].isin(col1_nums)].copy()
-    pl2 = rem_for_c2["pred_place_pct"].clip(1.0, 95.0)
-    ev2_cap = 1.80 if style_mode == "upset" else 1.50
-    ev2 = rem_for_c2["win_ev"].clip(0.35, ev2_cap)
+    c2_max_odds = 20.0 if style_mode == "solid" else (50.0 if style_mode == "upset" else 30.0)
+    c2_pool = rem_for_c2[rem_for_c2["win_odds"] <= c2_max_odds].copy()
+    if len(c2_pool) < 2:
+        c2_pool = rem_for_c2.copy()
+
+    pl2 = c2_pool["pred_place_pct"].clip(1.0, 95.0)
     if style_mode == "solid":
-        rem_for_c2["_c2_sc"] = (pl2 ** 1.00) * (ev2 ** 0.15)
+        c2_pool["_c2_sc"] = pl2
     elif style_mode == "upset":
-        rem_for_c2["_c2_sc"] = (pl2 ** 0.65) * (ev2 ** 0.70)
+        ev2 = c2_pool["win_ev"].clip(0.45, 1.65)
+        c2_pool["_c2_sc"] = (pl2 ** 0.80) * (ev2 ** 0.45)
     else:
-        rem_for_c2["_c2_sc"] = (pl2 ** 0.85) * (ev2 ** 0.40)
+        ev2 = c2_pool["win_ev"].clip(0.50, 1.30)
+        c2_pool["_c2_sc"] = (pl2 ** 1.00) * (ev2 ** 0.15)
 
     col2_nums = (
-        rem_for_c2.sort_values(["_c2_sc", "pred_place_pct"], ascending=[False, False])["horse_num"]
+        c2_pool.sort_values(["_c2_sc", "pred_place_pct"], ascending=[False, False])["horse_num"]
         .head(2)
         .astype(int)
         .tolist()
@@ -357,7 +362,13 @@ def build_budget_mode_tickets(
             else:
                 star_min_place = 14.0 if style_mode == "upset" else 18.0
                 star_ev_cap = 1.80 if style_mode == "upset" else 1.50
-                viable_star = rem_star[rem_star["pred_place_pct"] >= star_min_place].copy()
+                star_max_odds = 70.0 if style_mode == "upset" else 40.0
+                viable_star = rem_star[
+                    (rem_star["pred_place_pct"] >= star_min_place)
+                    & (rem_star["win_odds"] <= star_max_odds)
+                ].copy()
+                if viable_star.empty:
+                    viable_star = rem_star[rem_star["pred_place_pct"] >= star_min_place].copy()
                 star_pool = viable_star if not viable_star.empty else rem_star.copy()
                 star_pool["_star_sc"] = (
                     (star_pool["pred_place_pct"].clip(1.0, 95.0) ** 0.75)
