@@ -1305,16 +1305,19 @@ def render_race_list_tab(
             active_rid = str(default_item["race_id"])
 
     venues_in_day = list(dict.fromkeys(r["venue"] for r in fetched_list))
-    venue_tabs = venues_in_day
-    active_venue = st.session_state.get("rl_selected_venue") or st.session_state.get("selected_venue") or venue_tabs[0]
+    venue_tabs = venues_in_day + ["全レース"] if len(venues_in_day) > 1 else venues_in_day
+    active_venue = st.session_state.get("rl_selected_venue") or st.session_state.get("selected_venue") or venues_in_day[0]
     if active_venue not in venue_tabs:
-        active_venue = venue_tabs[0]
+        active_venue = venues_in_day[0]
     st.session_state["rl_selected_venue"] = active_venue
 
-    target_races = sorted(
-        [r for r in fetched_list if r["venue"] == active_venue],
-        key=lambda x: int(x["race_num"]),
-    )
+    if active_venue == "全レース":
+        target_races = list(fetched_list)
+    else:
+        target_races = sorted(
+            [r for r in fetched_list if r["venue"] == active_venue],
+            key=lambda x: int(x["race_num"]),
+        )
 
     total_day_loaded = sum(1 for r in fetched_list if str(r["race_id"]) in bundle_cache)
     total_day_cnt = len(fetched_list)
@@ -1344,9 +1347,12 @@ def render_race_list_tab(
     v_cols = st.columns(btn_weights)
     for i_v, v_name in enumerate(venue_tabs):
         with v_cols[i_v]:
-            v_loaded = sum(1 for r in fetched_list if r["venue"] == v_name and str(r["race_id"]) in bundle_cache)
-            v_total = sum(1 for r in fetched_list if r["venue"] == v_name)
-            btn_lbl = f"{v_name} ({v_loaded}/{v_total})"
+            if v_name == "全レース":
+                btn_lbl = f"全レース ({total_day_loaded}/{total_day_cnt})"
+            else:
+                v_loaded = sum(1 for r in fetched_list if r["venue"] == v_name and str(r["race_id"]) in bundle_cache)
+                v_total = sum(1 for r in fetched_list if r["venue"] == v_name)
+                btn_lbl = f"{v_name} ({v_loaded}/{v_total})"
             if st.button(
                 btn_lbl,
                 key=f"rl_venue_{v_name}",
@@ -1371,7 +1377,7 @@ def render_race_list_tab(
                 st.rerun()
 
     with v_cols[-1]:
-        refresh_lbl = f"{active_venue} 最新オッズ更新"
+        refresh_lbl = "全レース最新オッズ更新" if active_venue == "全レース" else f"{active_venue} 最新オッズ更新"
         if st.button(refresh_lbl, key=f"rl_refresh_{active_venue}", width="stretch"):
             failed_set.clear()
             ok_n, err_n = _fetch_race_bundles(
@@ -1412,7 +1418,7 @@ def render_race_list_tab(
         with f_c4:
             sort_mode = st.selectbox(
                 "並び順",
-                ["1R → 12R", "12R → 1R", "レース信頼度が高い順", "軸3着内率が高い順", "最高EVが高い順"],
+                ["発走時刻・R順", "12R → 1R", "レース信頼度が高い順", "軸3着内率が高い順", "最高EVが高い順"],
                 key="rl_sort_mode",
                 label_visibility="collapsed",
             )
@@ -1508,7 +1514,10 @@ def render_race_list_tab(
     elif sort_mode == "最高EVが高い順":
         filtered.sort(key=lambda r: (1 if r["loaded"] else 0, float(r.get("max_ev", -1.0))), reverse=True)
     else:
-        filtered.sort(key=lambda r: int(r["race_item"]["race_num"]))
+        if active_venue == "全レース":
+            filtered.sort(key=lambda r: _parse_start_time_key(r.get("start_time", ""), int(r["race_item"]["race_num"])))
+        else:
+            filtered.sort(key=lambda r: int(r["race_item"]["race_num"]))
 
     if not filtered:
         st.info("条件に一致するレースがありません。絞り込み条件をリセットしてください。")
@@ -1529,7 +1538,7 @@ def render_race_list_tab(
             f"◎3着内 {hit_top1_pl}/{len(done_recs)}R（{hit_top1_pl/len(done_recs)*100:.0f}%）{sa_txt}"
         )
 
-    show_venue_box = False
+    show_venue_box = (active_venue == "全レース")
 
     # レースカード一覧描画
     for rec in filtered:
