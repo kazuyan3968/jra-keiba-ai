@@ -11,12 +11,26 @@ from harville_calculator import (
     calculate_horse_place_probs,
 )
 
-SHARED_CACHE_TTL_SEC = 180.0
+SHARED_CACHE_TTL_SEC = 600.0
+_MAX_SHARED_AI_CACHE = 600
+_MAX_SHARED_PRED_CACHE = 800
 
 
 @st.cache_resource
 def _get_shared_bundle_store() -> dict:
     """プロセス内で全セッション共有する出馬表・オッズキャッシュ（スレッドセーフ）"""
+    return {}
+
+
+@st.cache_resource
+def _get_shared_ai_raw_store() -> dict:
+    """プロセス内で全セッション共有するLightGBM生予測キャッシュ（スライダー変更時の再推論を回避）"""
+    return {}
+
+
+@st.cache_resource
+def _get_shared_pred_store() -> dict:
+    """プロセス内で全セッション共有するレース一覧カード集計キャッシュ"""
     return {}
 
 
@@ -69,19 +83,44 @@ def compute_race_probabilities(
     if n == 0:
         return df
 
-    ai_pure_prob = np.clip(
-        np.asarray(train_model.predict_calibrated_win_probs(df, artifact), dtype=float),
-        1e-5,
-        0.99,
-    )
-    ai_pure_prob = ai_pure_prob / max(ai_pure_prob.sum(), 1e-9)
-
     odds_arr = np.clip(
         pd.to_numeric(df["win_odds"], errors="coerce").fillna(25.0).to_numpy(dtype=float),
         1.1,
         500.0,
     )
     df["win_odds"] = odds_arr
+
+    r0_meta = df.iloc[0]
+    hnum_sig = tuple(pd.to_numeric(df["horse_num"], errors="coerce").fillna(0).astype(int).tolist()) if "horse_num" in df.columns else ()
+    raw_cache_key = (
+        id(artifact),
+        str(r0_meta.get("race_id", "")),
+        n,
+        hnum_sig,
+        tuple(np.round(odds_arr, 2).tolist()),
+        str(r0_meta.get("track_condition", "")),
+        str(r0_meta.get("surface", "")),
+    )
+    ai_raw_store = _get_shared_ai_raw_store()
+    cached_raw = ai_raw_store.get(raw_cache_key)
+    if cached_raw is not None:
+        ai_pure_prob, cached_ai_pl = cached_raw
+    else:
+        ai_pure_prob = np.clip(
+            np.asarray(train_model.predict_calibrated_win_probs(df, artifact), dtype=float),
+            1e-5,
+            0.99,
+        )
+        ai_pure_prob = ai_pure_prob / max(ai_pure_prob.sum(), 1e-9)
+        cached_ai_pl = None
+        if hasattr(train_model, "predict_calibrated_place_probs"):
+            ai_pl_raw = train_model.predict_calibrated_place_probs(df, artifact)
+            if ai_pl_raw is not None and len(ai_pl_raw) == n:
+                cached_ai_pl = np.asarray(ai_pl_raw, dtype=float)
+        if len(ai_raw_store) >= _MAX_SHARED_AI_CACHE:
+            ai_raw_store.pop(next(iter(ai_raw_store)), None)
+        ai_raw_store[raw_cache_key] = (ai_pure_prob, cached_ai_pl)
+
     mkt_raw = 0.80 / odds_arr
 
     fj_place_mult = np.ones(n, dtype=float)
@@ -114,20 +153,17 @@ def compute_race_probabilities(
     df = calculate_horse_place_probs(df, prob_col="win_prob")
 
     # 3着内モデルとの穏やかな線形ブレンド（比重を eff_ai_weight に連動しインフレ防止）
-    if hasattr(train_model, "predict_calibrated_place_probs"):
-        ai_pl = train_model.predict_calibrated_place_probs(df, artifact)
-        if ai_pl is not None and len(ai_pl) == n:
-            base_pb = float(np.clip(place_blend, 0.0, 1.0))
-            eff_pb = float(np.clip(base_pb * (w / 0.85), 0.10, max(0.10, w * 0.85)))
-            ai_pl_arr = np.clip(np.asarray(ai_pl, dtype=float) * fj_place_mult, 0.005, 0.90)
-            # 市場複勝率からかけ離れた大穴の3着内率膨張を抑えるソフト上限
-            soft_cap = np.clip(mkt_harv_pl * 2.2 + 0.08, 0.05, 0.88)
-            ai_pl_arr = np.minimum(ai_pl_arr, soft_cap)
-            harv_pl = np.clip(df["pred_place_pct"].to_numpy(dtype=float) / 100.0, 0.005, 0.90)
-            merged_pl = (eff_pb * ai_pl_arr) + ((1.0 - eff_pb) * harv_pl)
-            target_pl_sum = min(3.0, float(n))
-            merged_pl = np.clip(merged_pl * (target_pl_sum / max(merged_pl.sum(), 1e-9)), 0.005, 0.88)
-            df["pred_place_pct"] = (merged_pl * 100.0).round(2)
+    if cached_ai_pl is not None and len(cached_ai_pl) == n:
+        base_pb = float(np.clip(place_blend, 0.0, 1.0))
+        eff_pb = float(np.clip(base_pb * (w / 0.65), 0.18, max(0.18, w * 0.90)))
+        ai_pl_arr = np.clip(cached_ai_pl * fj_place_mult, 0.005, 0.90)
+        soft_cap = np.clip(mkt_harv_pl * 2.2 + 0.08, 0.05, 0.88)
+        ai_pl_arr = np.minimum(ai_pl_arr, soft_cap)
+        harv_pl = np.clip(df["pred_place_pct"].to_numpy(dtype=float) / 100.0, 0.005, 0.90)
+        merged_pl = (eff_pb * ai_pl_arr) + ((1.0 - eff_pb) * harv_pl)
+        target_pl_sum = min(3.0, float(n))
+        merged_pl = np.clip(merged_pl * (target_pl_sum / max(merged_pl.sum(), 1e-9)), 0.005, 0.88)
+        df["pred_place_pct"] = (merged_pl * 100.0).round(2)
 
     return df
 
@@ -1182,7 +1218,7 @@ def _fetch_race_bundles(
     prog = st.progress(0, text=f"{label_prefix} (0/{len(targets)}R)")
     ok_cnt = 0
     err_cnt = 0
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         futs = {
             ex.submit(shutuba_scraper.fetch_shutuba_and_odds, race_id=r["race_id"], date_str=date_key): str(r["race_id"])
             for r in targets
@@ -1304,267 +1340,297 @@ def render_race_list_tab(
             )
             active_rid = str(default_item["race_id"])
 
-    venues_in_day = list(dict.fromkeys(r["venue"] for r in fetched_list))
-    venue_tabs = venues_in_day + ["全レース"] if len(venues_in_day) > 1 else venues_in_day
-    active_venue = st.session_state.get("rl_selected_venue") or st.session_state.get("selected_venue") or venues_in_day[0]
-    if active_venue not in venue_tabs:
-        active_venue = venues_in_day[0]
-    st.session_state["rl_selected_venue"] = active_venue
+    def _set_rl_venue_cb(v_name: str):
+        st.session_state["rl_selected_venue"] = v_name
 
-    if active_venue == "全レース":
-        target_races = list(fetched_list)
-    else:
-        target_races = sorted(
-            [r for r in fetched_list if r["venue"] == active_venue],
-            key=lambda x: int(x["race_num"]),
-        )
-
-    total_day_loaded = sum(1 for r in fetched_list if str(r["race_id"]) in bundle_cache)
-    total_day_cnt = len(fetched_list)
-    unloaded_in_view = sum(1 for r in target_races if str(r["race_id"]) not in bundle_cache)
-
-    # ヒーローヘッダー（ネイビー〜パープルグラデーション）
-    hero_html = (
-        '<div class="rl-hero">'
-        '<div class="rl-hero-top">'
-        '<div class="rl-hero-title-wrap">'
-        '<span class="rl-hero-title">JRA レース一覧</span>'
-        f'<span class="rl-model-pill">{html.escape(model_badge)}</span>'
-        '</div>'
-        '<div class="rl-hero-right">'
-        f'<span class="rl-date-pill">{html.escape(date_jp)}</span>'
-        f'<span class="rl-progress-pill">全{total_day_loaded}/{total_day_cnt}R オッズ・予測反映済</span>'
-        '</div>'
-        '</div>'
-        '<div class="rl-hero-sub">当日の全レースのオッズとAI予測（信頼度 S/A/B/C）を自動表示中。右の「予想を開く →」から買い目・出馬表へ移動できます。</div>'
-        '</div>'
-    )
-    st.markdown(hero_html, unsafe_allow_html=True)
-
-    # 会場ピル切替 ＋ 最新更新ボタン行
-    st.markdown('<div class="rl-venue-zone"></div>', unsafe_allow_html=True)
-    btn_weights = [1.0] * len(venue_tabs) + ([1.35] if unloaded_in_view > 0 else []) + [1.35]
-    v_cols = st.columns(btn_weights)
-    for i_v, v_name in enumerate(venue_tabs):
-        with v_cols[i_v]:
-            if v_name == "全レース":
-                btn_lbl = f"全レース ({total_day_loaded}/{total_day_cnt})"
-            else:
-                v_loaded = sum(1 for r in fetched_list if r["venue"] == v_name and str(r["race_id"]) in bundle_cache)
-                v_total = sum(1 for r in fetched_list if r["venue"] == v_name)
-                btn_lbl = f"{v_name} ({v_loaded}/{v_total})"
-            if st.button(
-                btn_lbl,
-                key=f"rl_venue_{v_name}",
-                type="primary" if v_name == active_venue else "secondary",
-                width="stretch",
-            ):
-                st.session_state["rl_selected_venue"] = v_name
-                st.rerun()
-
-    if unloaded_in_view > 0:
-        with v_cols[-2]:
-            if st.button(f"未読込({unloaded_in_view}R)を再取得", key=f"rl_retry_{active_venue}", type="primary", width="stretch"):
-                failed_set.clear()
-                ok_n, err_n = _fetch_race_bundles(
-                    target_races, date_str, shutuba_scraper, bundle_cache, force=False, failed_set=failed_set,
-                    label_prefix="未読込レースを再取得中...",
-                )
-                if ok_n > 0:
-                    st.toast(f"{ok_n}レースを読み込みました。", icon="✅")
-                if err_n > 0:
-                    st.warning(f"{err_n}レースの取得に失敗しました。")
-                st.rerun()
-
-    with v_cols[-1]:
-        refresh_lbl = "全レース最新オッズ更新" if active_venue == "全レース" else f"{active_venue} 最新オッズ更新"
-        if st.button(refresh_lbl, key=f"rl_refresh_{active_venue}", width="stretch"):
-            failed_set.clear()
-            ok_n, err_n = _fetch_race_bundles(
-                target_races, date_str, shutuba_scraper, bundle_cache, force=True, failed_set=failed_set,
-                label_prefix="最新オッズを再取得中...",
-            )
-            st.session_state["rl_pred_cache"] = {}
-            if ok_n > 0:
-                st.toast(f"{ok_n}レースを最新オッズへ更新しました。", icon="🔄")
-            if err_n > 0:
-                st.warning(f"{err_n}レースの再取得に失敗しました。")
+    def _trigger_app_rerun():
+        try:
+            st.rerun(scope="app")
+        except TypeError:
             st.rerun()
 
-    # 検索・絞り込みバー
-    with st.container(border=True):
-        f_c1, f_c2, f_c3, f_c4 = st.columns([2.2, 0.95, 1.2, 1.25])
-        with f_c1:
-            search_q = st.text_input(
-                "検索・絞り込み",
-                placeholder="馬名・騎手・距離・レース名（例: 新馬 / 1600m / 信頼度 S）",
-                key="rl_search_q",
-                label_visibility="collapsed",
-            ).strip().lower()
-        with f_c2:
-            surf_filter = st.selectbox(
-                "馬場",
-                ["全馬場", "芝", "ダート", "障害"],
-                key="rl_surf_filter",
-                label_visibility="collapsed",
-            )
-        with f_c3:
-            cond_filter = st.selectbox(
-                "状態・種別",
-                ["全レース", "信頼度 S・Aのみ", "確定済のみ", "未確定のみ", "新馬・未勝利除く", "重賞・OPのみ", "EV注目あり"],
-                key="rl_cond_filter",
-                label_visibility="collapsed",
-            )
-        with f_c4:
-            sort_mode = st.selectbox(
-                "並び順",
-                ["発走時刻・R順", "12R → 1R", "レース信頼度が高い順", "軸3着内率が高い順", "最高EVが高い順"],
-                key="rl_sort_mode",
-                label_visibility="collapsed",
-            )
+    @st.fragment
+    def _render_race_list_interactive_fragment():
+        nonlocal active_rid
+        active_rid = st.session_state.get("selected_race_id", active_rid)
 
-    # 予測サマリー生成（条件が同じならキャッシュして超高速描画）
-    pred_cache = st.session_state.setdefault("rl_pred_cache", {})
-    records = []
-    for r_item in target_races:
-        rid = str(r_item["race_id"])
-        if rid in bundle_cache:
-            b = bundle_cache[rid]
-            sig_key = (
-                "v5_late_fix",
-                bool(dampen_foreign_jockey),
-                str(date_str)[:10],
-                rid,
-                len(b["shutuba_df"]),
-                round(float(base_ai_weight), 3),
-                bool(auto_adjust_weight),
-                round(float(place_blend), 3),
-                str(selected_style_mode),
-                bool(exclude_fav1),
-                round(float(max_axis_odds), 1),
-                round(float(ev_threshold), 2),
-                round(float(model_mtime), 1),
-                bool(b["shutuba_df"]["actual_rank"].notna().any()) if "actual_rank" in b["shutuba_df"].columns else False,
-            )
-            if sig_key not in pred_cache:
-                try:
-                    pred_cache[sig_key] = _compute_race_card_summary(
-                        race_item=r_item,
-                        bundle=b,
-                        artifact=artifact,
-                        train_model=train_model,
-                        base_ai_weight=base_ai_weight,
-                        auto_adjust_weight=auto_adjust_weight,
-                        get_effective_ai_weight_cb=get_effective_ai_weight_cb,
-                        place_blend=place_blend,
-                        style_mode=selected_style_mode,
-                        exclude_fav1=exclude_fav1,
-                        max_axis_odds=max_axis_odds,
-                        ev_threshold=ev_threshold,
-                        dampen_foreign_jockey=dampen_foreign_jockey,
-                    )
-                except Exception:
-                    pred_cache[sig_key] = {"loaded": False, "race_item": r_item}
-            records.append(pred_cache[sig_key])
+        venues_in_day = list(dict.fromkeys(r["venue"] for r in fetched_list))
+        venue_tabs = venues_in_day + ["全レース"] if len(venues_in_day) > 1 else venues_in_day
+        active_venue = st.session_state.get("rl_selected_venue") or st.session_state.get("selected_venue") or venues_in_day[0]
+        if active_venue not in venue_tabs:
+            active_venue = venues_in_day[0]
+        st.session_state["rl_selected_venue"] = active_venue
+
+        if active_venue == "全レース":
+            target_races = list(fetched_list)
         else:
-            records.append({"loaded": False, "race_item": r_item})
+            target_races = sorted(
+                [r for r in fetched_list if r["venue"] == active_venue],
+                key=lambda x: int(x["race_num"]),
+            )
 
-    # フィルタ適用
-    filtered = []
-    for rec in records:
-        if not rec["loaded"]:
-            if search_q:
-                raw_lbl = str(rec["race_item"].get("label", "")).lower()
-                if search_q not in raw_lbl:
+        total_day_loaded = sum(1 for r in fetched_list if str(r["race_id"]) in bundle_cache)
+        total_day_cnt = len(fetched_list)
+        unloaded_in_view = sum(1 for r in target_races if str(r["race_id"]) not in bundle_cache)
+
+        # ヒーローヘッダー（ネイビー〜パープルグラデーション）
+        hero_html = (
+            '<div class="rl-hero">'
+            '<div class="rl-hero-top">'
+            '<div class="rl-hero-title-wrap">'
+            '<span class="rl-hero-title">JRA レース一覧</span>'
+            f'<span class="rl-model-pill">{html.escape(model_badge)}</span>'
+            '</div>'
+            '<div class="rl-hero-right">'
+            f'<span class="rl-date-pill">{html.escape(date_jp)}</span>'
+            f'<span class="rl-progress-pill">全{total_day_loaded}/{total_day_cnt}R オッズ・予測反映済</span>'
+            '</div>'
+            '</div>'
+            '<div class="rl-hero-sub">当日の全レースのオッズとAI予測（信頼度 S/A/B/C）を自動表示中。右の「予想を開く →」から買い目・出馬表へ移動できます。</div>'
+            '</div>'
+        )
+        st.markdown(hero_html, unsafe_allow_html=True)
+
+        # 会場ピル切替 ＋ 最新更新ボタン行（on_clickで二重リロードを解消）
+        st.markdown('<div class="rl-venue-zone"></div>', unsafe_allow_html=True)
+        btn_weights = [1.0] * len(venue_tabs) + ([1.35] if unloaded_in_view > 0 else []) + [1.35]
+        v_cols = st.columns(btn_weights)
+        for i_v, v_name in enumerate(venue_tabs):
+            with v_cols[i_v]:
+                if v_name == "全レース":
+                    btn_lbl = f"全レース ({total_day_loaded}/{total_day_cnt})"
+                else:
+                    v_loaded = sum(1 for r in fetched_list if r["venue"] == v_name and str(r["race_id"]) in bundle_cache)
+                    v_total = sum(1 for r in fetched_list if r["venue"] == v_name)
+                    btn_lbl = f"{v_name} ({v_loaded}/{v_total})"
+                st.button(
+                    btn_lbl,
+                    key=f"rl_venue_{v_name}",
+                    type="primary" if v_name == active_venue else "secondary",
+                    width="stretch",
+                    on_click=_set_rl_venue_cb,
+                    args=(v_name,),
+                )
+
+        if unloaded_in_view > 0:
+            with v_cols[-2]:
+                if st.button(f"未読込({unloaded_in_view}R)を再取得", key=f"rl_retry_{active_venue}", type="primary", width="stretch"):
+                    failed_set.clear()
+                    ok_n, err_n = _fetch_race_bundles(
+                        target_races, date_str, shutuba_scraper, bundle_cache, force=False, failed_set=failed_set,
+                        label_prefix="未読込レースを再取得中...",
+                    )
+                    if ok_n > 0:
+                        st.toast(f"{ok_n}レースを読み込みました。", icon="✅")
+                    if err_n > 0:
+                        st.warning(f"{err_n}レースの取得に失敗しました。")
+                    st.rerun()
+
+        with v_cols[-1]:
+            refresh_lbl = "全レース最新オッズ更新" if active_venue == "全レース" else f"{active_venue} 最新オッズ更新"
+            if st.button(refresh_lbl, key=f"rl_refresh_{active_venue}", width="stretch"):
+                failed_set.clear()
+                ok_n, err_n = _fetch_race_bundles(
+                    target_races, date_str, shutuba_scraper, bundle_cache, force=True, failed_set=failed_set,
+                    label_prefix="最新オッズを再取得中...",
+                )
+                st.session_state["rl_pred_cache"] = {}
+                _get_shared_pred_store().clear()
+                if ok_n > 0:
+                    st.toast(f"{ok_n}レースを最新オッズへ更新しました。", icon="🔄")
+                if err_n > 0:
+                    st.warning(f"{err_n}レースの再取得に失敗しました。")
+                st.rerun()
+
+        # 検索・絞り込みバー
+        with st.container(border=True):
+            f_c1, f_c2, f_c3, f_c4 = st.columns([2.2, 0.95, 1.2, 1.25])
+            with f_c1:
+                search_q = st.text_input(
+                    "検索・絞り込み",
+                    placeholder="馬名・騎手・距離・レース名（例: 新馬 / 1600m / 信頼度 S）",
+                    key="rl_search_q",
+                    label_visibility="collapsed",
+                ).strip().lower()
+            with f_c2:
+                surf_filter = st.selectbox(
+                    "馬場",
+                    ["全馬場", "芝", "ダート", "障害"],
+                    key="rl_surf_filter",
+                    label_visibility="collapsed",
+                )
+            with f_c3:
+                cond_filter = st.selectbox(
+                    "状態・種別",
+                    ["全レース", "信頼度 S・Aのみ", "確定済のみ", "未確定のみ", "新馬・未勝利除く", "重賞・OPのみ", "EV注目あり"],
+                    key="rl_cond_filter",
+                    label_visibility="collapsed",
+                )
+            with f_c4:
+                sort_mode = st.selectbox(
+                    "並び順",
+                    ["発走時刻・R順", "12R → 1R", "レース信頼度が高い順", "軸3着内率が高い順", "最高EVが高い順"],
+                    key="rl_sort_mode",
+                    label_visibility="collapsed",
+                )
+
+        # 予測サマリー生成（共有キャッシュ＋セッションキャッシュの二段構成で超高速描画）
+        pred_cache = st.session_state.setdefault("rl_pred_cache", {})
+        shared_pred_store = _get_shared_pred_store()
+        records = []
+        for r_item in target_races:
+            rid = str(r_item["race_id"])
+            if rid in bundle_cache:
+                b = bundle_cache[rid]
+                sdf = b["shutuba_df"]
+                odds_sig = tuple(np.round(pd.to_numeric(sdf["win_odds"], errors="coerce").fillna(25.0).to_numpy(dtype=float), 1).tolist()) if "win_odds" in sdf.columns else ()
+                sig_key = (
+                    "v6_smart_axis",
+                    bool(dampen_foreign_jockey),
+                    str(date_str)[:10],
+                    rid,
+                    len(sdf),
+                    odds_sig,
+                    round(float(base_ai_weight), 3),
+                    bool(auto_adjust_weight),
+                    round(float(place_blend), 3),
+                    str(selected_style_mode),
+                    bool(exclude_fav1),
+                    round(float(max_axis_odds), 1),
+                    round(float(ev_threshold), 2),
+                    round(float(model_mtime), 1),
+                    bool(sdf["actual_rank"].notna().any()) if "actual_rank" in sdf.columns else False,
+                )
+                rec_val = pred_cache.get(sig_key)
+                if rec_val is None:
+                    rec_val = shared_pred_store.get(sig_key)
+                    if rec_val is not None:
+                        pred_cache[sig_key] = rec_val
+                if rec_val is None:
+                    try:
+                        rec_val = _compute_race_card_summary(
+                            race_item=r_item,
+                            bundle=b,
+                            artifact=artifact,
+                            train_model=train_model,
+                            base_ai_weight=base_ai_weight,
+                            auto_adjust_weight=auto_adjust_weight,
+                            get_effective_ai_weight_cb=get_effective_ai_weight_cb,
+                            place_blend=place_blend,
+                            style_mode=selected_style_mode,
+                            exclude_fav1=exclude_fav1,
+                            max_axis_odds=max_axis_odds,
+                            ev_threshold=ev_threshold,
+                            dampen_foreign_jockey=dampen_foreign_jockey,
+                        )
+                    except Exception:
+                        rec_val = {"loaded": False, "race_item": r_item}
+                    pred_cache[sig_key] = rec_val
+                    if len(shared_pred_store) >= _MAX_SHARED_PRED_CACHE:
+                        shared_pred_store.pop(next(iter(shared_pred_store)), None)
+                    shared_pred_store[sig_key] = rec_val
+                records.append(rec_val)
+            else:
+                records.append({"loaded": False, "race_item": r_item})
+
+        # フィルタ適用
+        filtered = []
+        for rec in records:
+            if not rec["loaded"]:
+                if search_q:
+                    raw_lbl = str(rec["race_item"].get("label", "")).lower()
+                    if search_q not in raw_lbl:
+                        continue
+                if surf_filter != "全馬場" or cond_filter != "全レース":
                     continue
-            if surf_filter != "全馬場" or cond_filter != "全レース":
+                filtered.append(rec)
+                continue
+
+            if search_q and search_q not in rec["search_blob"]:
+                continue
+            if surf_filter != "全馬場" and rec["surf_cat"] != surf_filter:
+                continue
+            if cond_filter == "信頼度 S・Aのみ" and rec["race_conf"]["grade"] not in ("S", "A"):
+                continue
+            if cond_filter == "確定済のみ" and not rec["has_result"]:
+                continue
+            if cond_filter == "未確定のみ" and rec["has_result"]:
+                continue
+            if cond_filter == "新馬・未勝利除く" and (("新馬" in rec["raw_title"]) or ("未勝利" in rec["raw_title"])):
+                continue
+            if cond_filter == "重賞・OPのみ":
+                if not re.search(r"[\(（\[]\s*(?:J\.?\s*)?G\s*[123ⅠⅡⅢI]\s*[\)）\]]|[\(（\[]\s*L\s*[\)）\]]|リステッド|オープン|\(OP\)", rec["raw_title"], re.IGNORECASE):
+                    continue
+            if cond_filter == "EV注目あり" and rec["ev_hot_cnt"] == 0:
                 continue
             filtered.append(rec)
-            continue
 
-        if search_q and search_q not in rec["search_blob"]:
-            continue
-        if surf_filter != "全馬場" and rec["surf_cat"] != surf_filter:
-            continue
-        if cond_filter == "信頼度 S・Aのみ" and rec["race_conf"]["grade"] not in ("S", "A"):
-            continue
-        if cond_filter == "確定済のみ" and not rec["has_result"]:
-            continue
-        if cond_filter == "未確定のみ" and rec["has_result"]:
-            continue
-        if cond_filter == "新馬・未勝利除く" and (("新馬" in rec["raw_title"]) or ("未勝利" in rec["raw_title"])):
-            continue
-        if cond_filter == "重賞・OPのみ":
-            if not re.search(r"[\(（\[]\s*(?:J\.?\s*)?G\s*[123ⅠⅡⅢI]\s*[\)）\]]|[\(（\[]\s*L\s*[\)）\]]|リステッド|オープン|\(OP\)", rec["raw_title"], re.IGNORECASE):
-                continue
-        if cond_filter == "EV注目あり" and rec["ev_hot_cnt"] == 0:
-            continue
-        filtered.append(rec)
-
-    # 並び替え
-    if sort_mode == "12R → 1R":
-        filtered.sort(
-            key=lambda r: (int(r["race_item"]["race_num"]), _parse_start_time_key(r.get("start_time", ""), int(r["race_item"]["race_num"]))[0]),
-            reverse=True,
-        )
-    elif sort_mode == "レース信頼度が高い順":
-        filtered.sort(key=lambda r: (1 if r["loaded"] else 0, int(r.get("race_conf", {}).get("score", -1))), reverse=True)
-    elif sort_mode == "軸3着内率が高い順":
-        filtered.sort(key=lambda r: (1 if r["loaded"] else 0, float(r.get("top1_place", -1.0))), reverse=True)
-    elif sort_mode == "最高EVが高い順":
-        filtered.sort(key=lambda r: (1 if r["loaded"] else 0, float(r.get("max_ev", -1.0))), reverse=True)
-    else:
-        if active_venue == "全レース":
-            filtered.sort(key=lambda r: _parse_start_time_key(r.get("start_time", ""), int(r["race_item"]["race_num"])))
+        # 並び替え
+        if sort_mode == "12R → 1R":
+            filtered.sort(
+                key=lambda r: (int(r["race_item"]["race_num"]), _parse_start_time_key(r.get("start_time", ""), int(r["race_item"]["race_num"]))[0]),
+                reverse=True,
+            )
+        elif sort_mode == "レース信頼度が高い順":
+            filtered.sort(key=lambda r: (1 if r["loaded"] else 0, int(r.get("race_conf", {}).get("score", -1))), reverse=True)
+        elif sort_mode == "軸3着内率が高い順":
+            filtered.sort(key=lambda r: (1 if r["loaded"] else 0, float(r.get("top1_place", -1.0))), reverse=True)
+        elif sort_mode == "最高EVが高い順":
+            filtered.sort(key=lambda r: (1 if r["loaded"] else 0, float(r.get("max_ev", -1.0))), reverse=True)
         else:
-            filtered.sort(key=lambda r: int(r["race_item"]["race_num"]))
-
-    if not filtered:
-        st.info("条件に一致するレースがありません。絞り込み条件をリセットしてください。")
-        return
-
-    # 結果サマリー（確定済みレースが1つ以上ある場合）
-    done_recs = [r for r in records if r["loaded"] and r["has_result"]]
-    if done_recs:
-        hit_top1_win = sum(1 for r in done_recs if r["top1_actual"] == 1)
-        hit_top1_pl = sum(1 for r in done_recs if r["top1_actual"] in (1, 2, 3))
-        sa_done = [r for r in done_recs if r["race_conf"]["grade"] in ("S", "A")]
-        sa_txt = ""
-        if sa_done:
-            sa_pl = sum(1 for r in sa_done if r["top1_actual"] in (1, 2, 3))
-            sa_txt = f" ｜ 信頼度S・A限定 ◎3着内 {sa_pl}/{len(sa_done)}R（{sa_pl/len(sa_done)*100:.0f}%）"
-        st.caption(
-            f"📊 {active_venue} 確定済み {len(done_recs)}R 速報：◎1着 {hit_top1_win}/{len(done_recs)}R（{hit_top1_win/len(done_recs)*100:.0f}%） / "
-            f"◎3着内 {hit_top1_pl}/{len(done_recs)}R（{hit_top1_pl/len(done_recs)*100:.0f}%）{sa_txt}"
-        )
-
-    show_venue_box = (active_venue == "全レース")
-
-    # レースカード一覧描画
-    for rec in filtered:
-        r_item = rec["race_item"]
-        rid = str(r_item["race_id"])
-        st.markdown('<div class="rl-card-row-anchor"></div>', unsafe_allow_html=True)
-        c_card, c_act = st.columns([5.6, 1.15])
-        with c_card:
-            if rec["loaded"]:
-                st.markdown(_render_loaded_card_html(rec, ev_threshold, show_venue_in_box=show_venue_box), unsafe_allow_html=True)
+            if active_venue == "全レース":
+                filtered.sort(key=lambda r: _parse_start_time_key(r.get("start_time", ""), int(r["race_item"]["race_num"])))
             else:
-                st.markdown(_render_unloaded_card_html(r_item, show_venue_in_box=show_venue_box), unsafe_allow_html=True)
-        with c_act:
-            if rec["loaded"]:
-                if st.button("予想を開く →", key=f"rl_open_{rid}", type="primary" if rid == str(active_rid) else "secondary", width="stretch"):
-                    on_select_race_cb(r_item, date_str, preloaded_bundle=bundle_cache.get(rid), switch_to_main=True)
-                    st.session_state["active_tab"] = "レース予想・買い目"
-                    st.rerun()
-            else:
-                if st.button("読込", key=f"rl_fetch_one_{rid}", width="stretch"):
-                    with st.spinner(f"{r_item['venue']} {r_item['race_num']}R を取得中..."):
-                        try:
-                            bundle = shutuba_scraper.fetch_shutuba_and_odds(race_id=rid, date_str=date_str)
-                            bundle_cache[rid] = bundle
-                            store_shared_bundle(date_str, rid, bundle)
-                            failed_set.discard(rid)
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"取得エラー: {e}")
+                filtered.sort(key=lambda r: int(r["race_item"]["race_num"]))
+
+        if not filtered:
+            st.info("条件に一致するレースがありません。絞り込み条件をリセットしてください。")
+            return
+
+        # 結果サマリー（確定済みレースが1つ以上ある場合）
+        done_recs = [r for r in records if r["loaded"] and r["has_result"]]
+        if done_recs:
+            hit_top1_win = sum(1 for r in done_recs if r["top1_actual"] == 1)
+            hit_top1_pl = sum(1 for r in done_recs if r["top1_actual"] in (1, 2, 3))
+            sa_done = [r for r in done_recs if r["race_conf"]["grade"] in ("S", "A")]
+            sa_txt = ""
+            if sa_done:
+                sa_pl = sum(1 for r in sa_done if r["top1_actual"] in (1, 2, 3))
+                sa_txt = f" ｜ 信頼度S・A限定 ◎3着内 {sa_pl}/{len(sa_done)}R（{sa_pl/len(sa_done)*100:.0f}%）"
+            st.caption(
+                f"📊 {active_venue} 確定済み {len(done_recs)}R 速報：◎1着 {hit_top1_win}/{len(done_recs)}R（{hit_top1_win/len(done_recs)*100:.0f}%） / "
+                f"◎3着内 {hit_top1_pl}/{len(done_recs)}R（{hit_top1_pl/len(done_recs)*100:.0f}%）{sa_txt}"
+            )
+
+        show_venue_box = (active_venue == "全レース")
+
+        # レースカード一覧描画
+        for rec in filtered:
+            r_item = rec["race_item"]
+            rid = str(r_item["race_id"])
+            st.markdown('<div class="rl-card-row-anchor"></div>', unsafe_allow_html=True)
+            c_card, c_act = st.columns([5.6, 1.15])
+            with c_card:
+                if rec["loaded"]:
+                    st.markdown(_render_loaded_card_html(rec, ev_threshold, show_venue_in_box=show_venue_box), unsafe_allow_html=True)
+                else:
+                    st.markdown(_render_unloaded_card_html(r_item, show_venue_in_box=show_venue_box), unsafe_allow_html=True)
+            with c_act:
+                if rec["loaded"]:
+                    if st.button("予想を開く →", key=f"rl_open_{rid}", type="primary" if rid == str(active_rid) else "secondary", width="stretch"):
+                        on_select_race_cb(r_item, date_str, preloaded_bundle=bundle_cache.get(rid), switch_to_main=True)
+                        st.session_state["active_tab"] = "レース予想・買い目"
+                        _trigger_app_rerun()
+                else:
+                    if st.button("読込", key=f"rl_fetch_one_{rid}", width="stretch"):
+                        with st.spinner(f"{r_item['venue']} {r_item['race_num']}R を取得中..."):
+                            try:
+                                bundle = shutuba_scraper.fetch_shutuba_and_odds(race_id=rid, date_str=date_str)
+                                bundle_cache[rid] = bundle
+                                store_shared_bundle(date_str, rid, bundle)
+                                failed_set.discard(rid)
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"取得エラー: {e}")
+
+    _render_race_list_interactive_fragment()

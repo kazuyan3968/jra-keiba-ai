@@ -1,5 +1,4 @@
 from datetime import date, datetime, timedelta
-import importlib
 from importlib.util import module_from_spec, spec_from_file_location
 import html
 import json
@@ -14,12 +13,6 @@ import win5_engine
 import horse_detail_view
 import pickup_races_view
 import race_list_view
-
-importlib.reload(harville_calculator)
-importlib.reload(win5_engine)
-importlib.reload(horse_detail_view)
-importlib.reload(pickup_races_view)
-importlib.reload(race_list_view)
 from harville_calculator import (
     build_budget_mode_tickets,
     calculate_exacta_probabilities,
@@ -28,20 +21,26 @@ from harville_calculator import (
     calculate_trio_probabilities,
 )
 
-# 各種モジュールを読み込み
-spec_train = spec_from_file_location("train_model", "02_train_model.py")
-train_model = module_from_spec(spec_train)
-spec_train.loader.exec_module(train_model)
-
-spec_scraper = spec_from_file_location("shutuba_scraper", "06_shutuba_scraper.py")
-shutuba_scraper = module_from_spec(spec_scraper)
-spec_scraper.loader.exec_module(shutuba_scraper)
-
-spec_tracker = spec_from_file_location("bet_tracker", "07_bet_tracker.py")
-bet_tracker = module_from_spec(spec_tracker)
-spec_tracker.loader.exec_module(bet_tracker)
-
 st.set_page_config(page_title="ウマゴリズム | 期待値＆買い目シミュレーター", layout="wide")
+
+
+@st.cache_resource
+def _load_numbered_modules():
+    """数値プレフィックス付きモジュールをプロセス起動時に1回だけ読み込む（毎回再読込を防止）"""
+    def _load_one(mod_name: str, filepath: str):
+        spec = spec_from_file_location(mod_name, filepath)
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    return (
+        _load_one("train_model", "02_train_model.py"),
+        _load_one("shutuba_scraper", "06_shutuba_scraper.py"),
+        _load_one("bet_tracker", "07_bet_tracker.py"),
+    )
+
+
+train_model, shutuba_scraper, bet_tracker = _load_numbered_modules()
 
 # ==============================================================================
 # カスタムCSS
@@ -400,7 +399,7 @@ def load_artifact(model_mtime: float):
     return train_model.load_model_artifact("models/keiba_lgbm.pkl")
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=3600)
 def load_tuned_strategy(cfg_mtime: float) -> dict:
     """08_backtest_and_tune.py が生成した最適買い目設定があれば自動読み込みする"""
     cfg_path = os.path.join("models", "tuned_strategy.json")
@@ -447,7 +446,7 @@ def get_effective_ai_weight(
     surf = str(surface or "").strip()
 
     if "障" in surf or "障害" in title:
-        eff_w = min(w, 0.35)
+        eff_w = min(w, 0.40)
         return eff_w, "障害戦補正"
     if "新馬" in title:
         eff_w = min(w, 0.30)
@@ -456,27 +455,27 @@ def get_effective_ai_weight(
         eff_w = min(w, 0.30)
         return eff_w, "未勝利補正"
 
-    # 重賞（G1〜G3）・OP・L・ハンデ戦：市場情報の価値が非常に高いため25%上限
+    # 重賞（G1〜G3）・OP・L・ハンデ戦：対数線形ブレンド前提で35%上限（1番人気固定を防ぎつつ大穴暴走も抑制）
     if re.search(
         r"[\(（\[]\s*(?:J\.?\s*)?G\s*[123ⅠⅡⅢI]\s*[\)）\]]|[\(（\[]\s*L\s*[\)）\]]|リステッド|オープン|\(OP\)|ハンデ",
         title,
         re.IGNORECASE,
     ):
-        eff_w = min(w, 0.25)
+        eff_w = min(w, 0.35)
         return eff_w, "重賞・OP補正"
 
-    # 特別戦（9〜12Rの〇〇S・〇〇特別・〇〇賞・〇〇杯）：25%上限
+    # 特別戦（9〜12Rの〇〇S・〇〇特別・〇〇賞・〇〇杯）：35%上限
     if re.search(r"(?:特別|ステークス|賞|杯|S)$", title):
-        eff_w = min(w, 0.25)
+        eff_w = min(w, 0.35)
         return eff_w, "特別戦補正"
 
-    # 2勝・3勝クラス：30%上限
+    # 2勝・3勝クラス：38%上限
     if ("2勝" in title) or ("3勝" in title):
-        eff_w = min(w, 0.30)
+        eff_w = min(w, 0.38)
         return eff_w, "上級条件補正"
 
-    # 1勝クラス・その他条件戦：35%上限
-    eff_w = min(w, 0.35)
+    # 1勝クラス・その他条件戦：40%上限
+    eff_w = min(w, 0.40)
     if eff_w < w - 1e-6:
         return eff_w, "条件戦補正"
     return w, ""
@@ -517,8 +516,8 @@ def _cached_find_nearest_race_day(base_date_str: str) -> tuple[str, list[dict]]:
     return base_dt.strftime("%Y-%m-%d"), []
 
 
-@st.cache_data(ttl=30)
-def get_training_data_status(_artifact: dict | None = None, model_mtime: float = 0.0) -> dict:
+@st.cache_data(ttl=3600)
+def get_training_data_status(_artifact: dict | None = None, model_mtime: float = 0.0, hist_mtime: float = 0.0) -> dict:
     hist_path = "data/historical_races.csv"
     if os.path.exists(hist_path):
         try:
@@ -685,7 +684,8 @@ artifact = load_artifact(model_mtime)
 model = artifact["model"]
 feature_cols = artifact["feature_cols"]
 category_maps = artifact["category_maps"]
-train_status = get_training_data_status(artifact, model_mtime)
+hist_mtime = os.path.getmtime("data/historical_races.csv") if os.path.exists("data/historical_races.csv") else 0.0
+train_status = get_training_data_status(artifact, model_mtime, hist_mtime)
 
 tuned_path = os.path.join("models", "tuned_strategy.json")
 tuned_mtime = os.path.getmtime(tuned_path) if os.path.exists(tuned_path) else 0.0
@@ -828,27 +828,23 @@ ev_threshold = st.sidebar.slider(
     step=0.05,
 )
 
-# 対象出馬表の決定
-if "active_race_df" in st.session_state:
-    race_df = st.session_state["active_race_df"].copy()
+# アクティブレースのタイトル・馬場情報のみ軽量取得（一覧タブ等では重い推論・ハービル計算をスキップ）
+_active_src_df = st.session_state.get("active_race_df")
+if isinstance(_active_src_df, pd.DataFrame) and not _active_src_df.empty:
+    cur_race_title = (
+        str(_active_src_df.iloc[0]["race_title"]).strip()
+        if "race_title" in _active_src_df.columns and pd.notna(_active_src_df.iloc[0]["race_title"])
+        else ""
+    )
+    cur_race_surface = (
+        str(_active_src_df.iloc[0]["surface"]).strip()
+        if "surface" in _active_src_df.columns and pd.notna(_active_src_df.iloc[0]["surface"])
+        else ""
+    )
 else:
-    race_df = pd.read_csv("data/upcoming_race.csv")
+    cur_race_title = ""
+    cur_race_surface = ""
 
-pair_odds_df = st.session_state.get("auto_pair_odds_df")
-exacta_odds_df = st.session_state.get("auto_exacta_odds_df")
-trio_odds_df = st.session_state.get("auto_trio_odds_df")
-
-# レース種別に応じた AI独自度の自動補正
-cur_race_title = (
-    str(race_df.iloc[0]["race_title"]).strip()
-    if len(race_df) > 0 and "race_title" in race_df.columns and pd.notna(race_df.iloc[0]["race_title"])
-    else ""
-)
-cur_race_surface = (
-    str(race_df.iloc[0]["surface"]).strip()
-    if len(race_df) > 0 and "surface" in race_df.columns and pd.notna(race_df.iloc[0]["surface"])
-    else ""
-)
 eff_ai_weight, weight_note = get_effective_ai_weight(
     base_weight=ai_weight,
     race_title=cur_race_title,
@@ -856,116 +852,120 @@ eff_ai_weight, weight_note = get_effective_ai_weight(
     auto_adjust=auto_adjust_weight,
 )
 
-# 1〜2. 単勝予測確率・2着内率・3着内率の算出（対数線形ブレンド＋外国人騎手人気先行補正）
-race_df = race_list_view.compute_race_probabilities(
-    df_in=race_df,
-    artifact=artifact,
-    train_model=train_model,
-    eff_ai_weight=eff_ai_weight,
-    place_blend=float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0)),
-    dampen_foreign_jockey=dampen_foreign_jockey,
-)
 
-pairs_df = calculate_pair_probabilities(race_df, prob_col="win_prob", pair_odds_df=pair_odds_df)
-exacta_df = calculate_exacta_probabilities(race_df, prob_col="win_prob", exacta_odds_df=exacta_odds_df)
-trio_df = calculate_trio_probabilities(race_df, prob_col="win_prob", trio_odds_df=trio_odds_df)
-
-budget_modes = build_budget_mode_tickets(
-    horses_df=race_df,
-    pairs_df=pairs_df,
-    exacta_df=exacta_df,
-    trio_df=trio_df,
-    exclude_fav1=exclude_fav1,
-    style_mode=selected_style_mode,
-    max_axis_odds=float(tuned_cfg.get("max_axis_odds", 20.0)),
-)
-
-# 200円モード（期待値×的中率バランス最上位の厳選2点）を生成
-df_300_src = budget_modes["mode_300"]["tickets_df"]
-df_200_tickets = df_300_src.head(2).copy().reset_index(drop=True)
-if not df_200_tickets.empty and "購入額(円)" in df_200_tickets.columns:
-    df_200_tickets["購入額(円)"] = 100
-    cost_200 = int(df_200_tickets["購入額(円)"].sum())
-else:
-    cost_200 = len(df_200_tickets) * 100
-budget_modes["mode_200"] = {
-    "tickets_df": df_200_tickets,
-    "total_cost": cost_200,
-}
-
-# 人気順・期待値・偏差値風能力スコアの付与
-race_df["popularity"] = race_df["win_odds"].rank(method="min", ascending=True).astype(int)
-race_df["単勝期待値(EV)"] = (race_df["pred_win_pct"] / 100.0) * race_df["win_odds"]
-
-p_mean = race_df["pred_place_pct"].mean()
-p_std = max(race_df["pred_place_pct"].std(), 1e-6)
-race_df["ability_score"] = np.clip(50.0 + ((race_df["pred_place_pct"] - p_mean) / p_std) * 8.5, 35.0, 78.0).round(1)
-
-# 買い目（3連複フォーメーション1-2-4：◎ / ○▲ / △☆）と出走表の並び・印・シグナルを完全一致させる
-m500_ref = budget_modes["mode_500"]
-score_map = dict(
-    zip(
-        race_df["horse_num"].astype(int),
-        zip(race_df["pred_place_pct"].astype(float), race_df["pred_win_pct"].astype(float)),
+def _compute_main_race_bundle(
+    src_df: pd.DataFrame,
+    pair_odds_df,
+    exacta_odds_df,
+    trio_odds_df,
+    eff_w: float,
+    place_blend_val: float,
+    dampen_fj: bool,
+    style_mode_val: str,
+    exclude_fav1_val: bool,
+    max_axis_odds_val: float,
+) -> tuple[pd.DataFrame, dict]:
+    """メイン予想タブ用の確率・ハービル・買い目・出走表並びを一括算出しキャッシュ可能にする"""
+    r_df = race_list_view.compute_race_probabilities(
+        df_in=src_df,
+        artifact=artifact,
+        train_model=train_model,
+        eff_ai_weight=eff_w,
+        place_blend=place_blend_val,
+        dampen_foreign_jockey=dampen_fj,
     )
-)
-col1_ordered = [int(h) for h in m500_ref.get("col1", m500_ref.get("axis", []))]
-col2_raw = [int(h) for h in m500_ref.get("col2", []) if int(h) not in col1_ordered]
-col2_ordered = sorted(col2_raw, key=lambda h: score_map.get(h, (0.0, 0.0)), reverse=True)
-used_12 = set(col1_ordered) | set(col2_ordered)
-extra_c3_ordered = [int(h) for h in m500_ref.get("col3", m500_ref.get("followers", [])) if int(h) not in used_12]
-used_nums = used_12 | set(extra_c3_ordered)
-rest_ordered = sorted(
-    [int(h) for h in race_df["horse_num"].astype(int).tolist() if int(h) not in used_nums],
-    key=lambda h: score_map.get(h, (0.0, 0.0)),
-    reverse=True,
-)
-display_order = col1_ordered + col2_ordered + extra_c3_ordered + rest_ordered
-order_rank_map = {h: idx for idx, h in enumerate(display_order)}
 
-race_df["_disp_ord"] = race_df["horse_num"].astype(int).map(order_rank_map)
-race_df = race_df.sort_values("_disp_ord", ascending=True).drop(columns=["_disp_ord"]).reset_index(drop=True)
-race_df["ai_rank"] = np.arange(1, len(race_df) + 1)
+    p_df = calculate_pair_probabilities(r_df, prob_col="win_prob", pair_odds_df=pair_odds_df)
+    e_df = calculate_exacta_probabilities(r_df, prob_col="win_prob", exacta_odds_df=exacta_odds_df)
+    t_df = calculate_trio_probabilities(r_df, prob_col="win_prob", trio_odds_df=trio_odds_df)
 
-mark_map: dict[int, str] = {}
-top5_marks = ["◎", "○", "▲", "△", "☆"]
-for idx_m, h_m in enumerate((col1_ordered + col2_ordered + extra_c3_ordered)[:5]):
-    mark_map[h_m] = top5_marks[idx_m]
-race_df["印"] = race_df["horse_num"].astype(int).map(lambda h: mark_map.get(h, "--"))
+    b_modes = build_budget_mode_tickets(
+        horses_df=r_df,
+        pairs_df=p_df,
+        exacta_df=e_df,
+        trio_df=t_df,
+        exclude_fav1=exclude_fav1_val,
+        style_mode=style_mode_val,
+        max_axis_odds=max_axis_odds_val,
+    )
 
-
-def get_signal_and_conf(row) -> tuple[str, str]:
-    rank = int(row["ai_rank"])
-    win_p = float(row["pred_win_pct"])
-
-    # 上から綺麗に階段状（軸 → 複勝圏 → 紐候補 → 様子見）に並ぶ4段階シグナル
-    if rank == 1:
-        sig = '<span class="sig-axis">軸</span>'
-    elif rank in (2, 3):
-        sig = '<span class="sig-place">複勝圏</span>'
-    elif rank in (4, 5, 6):
-        sig = '<span class="sig-himo">紐候補</span>'
+    df_300_src = b_modes["mode_300"]["tickets_df"]
+    df_200_tickets = df_300_src.head(2).copy().reset_index(drop=True)
+    if not df_200_tickets.empty and "購入額(円)" in df_200_tickets.columns:
+        df_200_tickets["購入額(円)"] = 100
+        cost_200 = int(df_200_tickets["購入額(円)"].sum())
     else:
-        sig = '<span class="sig-wait">様子見</span>'
+        cost_200 = len(df_200_tickets) * 100
+    b_modes["mode_200"] = {
+        "tickets_df": df_200_tickets,
+        "total_cost": cost_200,
+    }
 
-    if rank == 1 and win_p >= 22.0:
-        conf = '<span class="conf-s">S</span>'
-    elif rank == 1 or (rank == 2 and win_p >= 14.0):
-        conf = '<span class="conf-a">A</span>'
-    elif rank <= 3 and win_p >= 9.0:
-        conf = '<span class="conf-b">B</span>'
-    else:
-        conf = '<span class="conf-none">-</span>'
-    return sig, conf
+    r_df["popularity"] = r_df["win_odds"].rank(method="min", ascending=True).astype(int)
+    r_df["単勝期待値(EV)"] = (r_df["pred_win_pct"] / 100.0) * r_df["win_odds"]
 
+    p_mean = r_df["pred_place_pct"].mean()
+    p_std = max(r_df["pred_place_pct"].std(), 1e-6)
+    r_df["ability_score"] = np.clip(50.0 + ((r_df["pred_place_pct"] - p_mean) / p_std) * 8.5, 35.0, 78.0).round(1)
 
-sigs, confs = [], []
-for _, r in race_df.iterrows():
-    s_html, c_html = get_signal_and_conf(r)
-    sigs.append(s_html)
-    confs.append(c_html)
-race_df["signal_html"] = sigs
-race_df["conf_html"] = confs
+    m500_ref = b_modes["mode_500"]
+    score_map = dict(
+        zip(
+            r_df["horse_num"].astype(int),
+            zip(r_df["pred_place_pct"].astype(float), r_df["pred_win_pct"].astype(float)),
+        )
+    )
+    col1_ordered = [int(h) for h in m500_ref.get("col1", m500_ref.get("axis", []))]
+    col2_raw = [int(h) for h in m500_ref.get("col2", []) if int(h) not in col1_ordered]
+    col2_ordered = sorted(col2_raw, key=lambda h: score_map.get(h, (0.0, 0.0)), reverse=True)
+    used_12 = set(col1_ordered) | set(col2_ordered)
+    extra_c3_ordered = [int(h) for h in m500_ref.get("col3", m500_ref.get("followers", [])) if int(h) not in used_12]
+    used_nums = used_12 | set(extra_c3_ordered)
+    rest_ordered = sorted(
+        [int(h) for h in r_df["horse_num"].astype(int).tolist() if int(h) not in used_nums],
+        key=lambda h: score_map.get(h, (0.0, 0.0)),
+        reverse=True,
+    )
+    display_order = col1_ordered + col2_ordered + extra_c3_ordered + rest_ordered
+    order_rank_map = {h: idx for idx, h in enumerate(display_order)}
+
+    r_df["_disp_ord"] = r_df["horse_num"].astype(int).map(order_rank_map)
+    r_df = r_df.sort_values("_disp_ord", ascending=True).drop(columns=["_disp_ord"]).reset_index(drop=True)
+    r_df["ai_rank"] = np.arange(1, len(r_df) + 1)
+
+    mark_map: dict[int, str] = {}
+    top5_marks = ["◎", "○", "▲", "△", "☆"]
+    for idx_m, h_m in enumerate((col1_ordered + col2_ordered + extra_c3_ordered)[:5]):
+        mark_map[h_m] = top5_marks[idx_m]
+    r_df["印"] = r_df["horse_num"].astype(int).map(lambda h: mark_map.get(h, "--"))
+
+    sigs, confs = [], []
+    for row in r_df.itertuples(index=False):
+        rank = int(row.ai_rank)
+        win_p = float(row.pred_win_pct)
+        if rank == 1:
+            sig = '<span class="sig-axis">軸</span>'
+        elif rank in (2, 3):
+            sig = '<span class="sig-place">複勝圏</span>'
+        elif rank in (4, 5, 6):
+            sig = '<span class="sig-himo">紐候補</span>'
+        else:
+            sig = '<span class="sig-wait">様子見</span>'
+
+        if rank == 1 and win_p >= 22.0:
+            conf = '<span class="conf-s">S</span>'
+        elif rank == 1 or (rank == 2 and win_p >= 14.0):
+            conf = '<span class="conf-a">A</span>'
+        elif rank <= 3 and win_p >= 9.0:
+            conf = '<span class="conf-b">B</span>'
+        else:
+            conf = '<span class="conf-none">-</span>'
+        sigs.append(sig)
+        confs.append(conf)
+    r_df["signal_html"] = sigs
+    r_df["conf_html"] = confs
+    return r_df, b_modes
+
 
 # ==============================================================================
 # トップナビゲーションバー
@@ -1003,18 +1003,22 @@ TAB_OPTIONS = [
 if st.session_state.get("active_tab") not in TAB_OPTIONS:
     st.session_state["active_tab"] = "レース一覧"
 
+def _set_active_tab_cb(tab_name: str):
+    st.session_state["active_tab"] = tab_name
+
+
 st.markdown('<div class="main-tab-zone"></div>', unsafe_allow_html=True)
 nav_tab_cols = st.columns([0.95, 1.30, 1.20, 1.25, 1.00, 1.45])
 for idx_tb, tb_name in enumerate(TAB_OPTIONS):
     with nav_tab_cols[idx_tb]:
-        if st.button(
+        st.button(
             tb_name,
             key=f"main_nav_tab_{idx_tb}",
             type="primary" if st.session_state["active_tab"] == tb_name else "secondary",
             width="stretch",
-        ):
-            st.session_state["active_tab"] = tb_name
-            st.rerun()
+            on_click=_set_active_tab_cb,
+            args=(tb_name,),
+        )
 
 active_tab = st.session_state["active_tab"]
 
@@ -1022,6 +1026,61 @@ active_tab = st.session_state["active_tab"]
 # タブ1：メインの予想・買い目画面
 # ==============================================================================
 if active_tab == "レース予想・買い目":
+    if "active_race_df" in st.session_state and isinstance(st.session_state["active_race_df"], pd.DataFrame) and not st.session_state["active_race_df"].empty:
+        _raw_race_df = st.session_state["active_race_df"].copy()
+    else:
+        _raw_race_df = pd.read_csv("data/upcoming_race.csv")
+
+    pair_odds_df = st.session_state.get("auto_pair_odds_df")
+    exacta_odds_df = st.session_state.get("auto_exacta_odds_df")
+    trio_odds_df = st.session_state.get("auto_trio_odds_df")
+
+    _r0_raw = _raw_race_df.iloc[0]
+    _m_title = str(_r0_raw["race_title"]).strip() if "race_title" in _raw_race_df.columns and pd.notna(_r0_raw["race_title"]) else ""
+    _m_surf = str(_r0_raw["surface"]).strip() if "surface" in _raw_race_df.columns and pd.notna(_r0_raw["surface"]) else ""
+    eff_ai_weight, weight_note = get_effective_ai_weight(
+        base_weight=ai_weight,
+        race_title=_m_title,
+        surface=_m_surf,
+        auto_adjust=auto_adjust_weight,
+    )
+
+    _odds_sig = tuple(np.round(pd.to_numeric(_raw_race_df["win_odds"], errors="coerce").fillna(25.0).to_numpy(dtype=float), 2).tolist()) if "win_odds" in _raw_race_df.columns else ()
+    _main_sig = (
+        str(_r0_raw.get("race_id", "")),
+        len(_raw_race_df),
+        _odds_sig,
+        round(float(eff_ai_weight), 3),
+        round(float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0)), 3),
+        bool(dampen_foreign_jockey),
+        str(selected_style_mode),
+        bool(exclude_fav1),
+        round(float(tuned_cfg.get("max_axis_odds", 20.0)), 1),
+        round(float(model_mtime), 1),
+        id(pair_odds_df),
+        id(exacta_odds_df),
+        id(trio_odds_df),
+    )
+    _main_cache = st.session_state.setdefault("main_race_calc_cache", {})
+    if _main_sig in _main_cache:
+        race_df, budget_modes = _main_cache[_main_sig]
+    else:
+        race_df, budget_modes = _compute_main_race_bundle(
+            src_df=_raw_race_df,
+            pair_odds_df=pair_odds_df,
+            exacta_odds_df=exacta_odds_df,
+            trio_odds_df=trio_odds_df,
+            eff_w=eff_ai_weight,
+            place_blend_val=float(np.clip(tuned_cfg.get("place_blend", 0.50), 0.0, 1.0)),
+            dampen_fj=dampen_foreign_jockey,
+            style_mode_val=selected_style_mode,
+            exclude_fav1_val=exclude_fav1,
+            max_axis_odds_val=float(tuned_cfg.get("max_axis_odds", 20.0)),
+        )
+        if len(_main_cache) >= 24:
+            _main_cache.clear()
+        _main_cache[_main_sig] = (race_df, budget_modes)
+
     r_info = race_df.iloc[0]
     race_id_str = str(r_info.get("race_id", "202605050811"))
     race_num_int = int(race_id_str[-2:]) if len(race_id_str) >= 2 and race_id_str[-2:].isdigit() else 11
@@ -1042,9 +1101,14 @@ if active_tab == "レース予想・買い目":
         st.markdown('<div class="venue-nav-zone"></div>', unsafe_allow_html=True)
         v_cols = st.columns(len(venues_in_day) + 2)
         with v_cols[0]:
-            if st.button("← 一覧", key="btn_back_to_list", type="secondary", width="stretch"):
-                st.session_state["active_tab"] = "レース一覧"
-                st.rerun()
+            st.button(
+                "← 一覧",
+                key="btn_back_to_list",
+                type="secondary",
+                width="stretch",
+                on_click=_set_active_tab_cb,
+                args=("レース一覧",),
+            )
         for idx_v, v_name in enumerate(venues_in_day):
             with v_cols[idx_v + 1]:
                 is_active_v = (v_name == active_venue)
@@ -1271,47 +1335,47 @@ if active_tab == "レース予想・買い目":
 
     current_mode = st.session_state["selected_budget_mode"]
 
+    def _set_budget_mode_cb(m_str: str):
+        st.session_state["selected_budget_mode"] = m_str
+
     st.markdown('<div class="mode-btn-zone"></div>', unsafe_allow_html=True)
     btn_col0, btn_col1, btn_col2, btn_col3 = st.columns(4)
     with btn_col0:
-        if st.button(
+        st.button(
             "200円",
             key="btn_mode_200",
             type="primary" if current_mode == "200" else "secondary",
             width="stretch",
-        ):
-            st.session_state["selected_budget_mode"] = "200"
-            st.rerun()
-
+            on_click=_set_budget_mode_cb,
+            args=("200",),
+        )
     with btn_col1:
-        if st.button(
+        st.button(
             "300円",
             key="btn_mode_300",
             type="primary" if current_mode == "300" else "secondary",
             width="stretch",
-        ):
-            st.session_state["selected_budget_mode"] = "300"
-            st.rerun()
-
+            on_click=_set_budget_mode_cb,
+            args=("300",),
+        )
     with btn_col2:
-        if st.button(
+        st.button(
             "500円",
             key="btn_mode_500",
             type="primary" if current_mode == "500" else "secondary",
             width="stretch",
-        ):
-            st.session_state["selected_budget_mode"] = "500"
-            st.rerun()
-
+            on_click=_set_budget_mode_cb,
+            args=("500",),
+        )
     with btn_col3:
-        if st.button(
+        st.button(
             "2000円",
             key="btn_mode_2000",
             type="primary" if current_mode == "2000" else "secondary",
             width="stretch",
-        ):
-            st.session_state["selected_budget_mode"] = "2000"
-            st.rerun()
+            on_click=_set_budget_mode_cb,
+            args=("2000",),
+        )
 
     current_mode = st.session_state["selected_budget_mode"]
 
